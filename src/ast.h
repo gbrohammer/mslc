@@ -538,6 +538,10 @@ struct FieldAttributes {
 	// [[user(name)]]: the name Apple pairs a vertex output with a fragment input
 	// by, in place of the field's own name.
 	std::optional<std::string> userName;
+
+	// [[function_constant(b)]]: the field is an output only when the file-scope bool constant b holds
+	// (a function constant, or is_function_constant_defined of one). Lowered with [[sample_mask]] only.
+	std::optional<std::string> functionConstant;
 };
 
 struct StructField {

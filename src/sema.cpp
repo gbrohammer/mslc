@@ -12642,9 +12642,23 @@ namespace {
 
 			for (size_t i = 0; i < _outputs.size(); ++i) {
 				const StageVariable& output = _outputs[i];
-				const Id field = _builder.emitTyped(spirv::OpCompositeExtract, output.valueType,
+				Id field = _builder.emitTyped(spirv::OpCompositeExtract, output.valueType,
 					{ copy, static_cast<uint32_t>(i) });
-				const Id stored = structValue(_entryPoint->returnType)->fields[i].attributes.sampleMask
+				const FieldAttributes& attributes = structValue(_entryPoint->returnType)->fields[i].attributes;
+				if (attributes.sampleMask && attributes.functionConstant) {
+					// [[sample_mask, function_constant(b)]]: the field's mask while b holds, else every sample,
+					// which is what a fragment without the output gets.
+					Expression condition;
+					condition.kind = ExpressionKind::Identifier;
+					condition.name = *attributes.functionConstant;
+					const Id holds = emitExpression(condition);
+					if (!_types.isBool(_builder.typeOf(holds))) {
+						throw CompileError("[[function_constant(" + condition.name + ")]] needs a bool constant");
+					}
+					field = _builder.emitTyped(spirv::OpSelect, output.valueType,
+						{ holds, field, constantU32(0xffffffffu) });
+				}
+				const Id stored = attributes.sampleMask
 					? _builder.emitTyped(spirv::OpCompositeConstruct, output.interfaceType, { field })
 					: convert(field, output.valueType, output.interfaceType);
 				_builder.emit(spirv::OpStore, { output.variable, stored });

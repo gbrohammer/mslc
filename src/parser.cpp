@@ -5596,6 +5596,12 @@ FieldAttributes Parser::parseFieldAttributes() {
 				throw CompileError("[[color]] needs an index");
 			}
 			attributes.colorIndex = argument;
+		} else if (name == "function_constant") {
+			if (identifier.empty()) {
+				throw CompileError("[[function_constant]] on a struct field needs a file-scope bool constant, "
+					"which says whether the field is an output");
+			}
+			attributes.functionConstant = identifier;
 		} else if (const auto interpolation = interpolationFromName(name)) {
 			if (attributes.interpolation != Interpolation::None) {
 				throw CompileError("a struct field has more than one interpolation attribute; "
@@ -5611,6 +5617,12 @@ FieldAttributes Parser::parseFieldAttributes() {
 		}
 	});
 
+	// A field that is an output only under a condition has no counterpart in SPIR-V; a sample mask has one,
+	// since a mask of every sample changes nothing.
+	if (attributes.functionConstant && !attributes.sampleMask) {
+		throw CompileError("[[function_constant(" + *attributes.functionConstant + ")]] on a struct field is "
+			"lowered only with [[sample_mask]]; a conditional output of another kind is not lowered yet");
+	}
 	return attributes;
 }
 
@@ -5649,7 +5661,18 @@ void Parser::parseAttributeList(const std::function<void(const std::string&, std
 				throw CompileError("[[point_size]] takes no argument");
 			}
 			advance();
-			if (name == "user" || name == "depth") {
+			// function_constant(b) with a file-scope bool constant b makes a field conditional (an index
+			// otherwise, as on a file-scope constant).
+			const auto namesBoolConstant = [&](const std::string& text) {
+				return std::any_of(_unit.globals.begin(), _unit.globals.end(), [&](const VariableDeclaration& global) {
+					return global.name == text && global.type.scalar == ScalarKind::Bool && global.type.isScalar()
+						&& !global.type.isPointer && !global.type.arrayLength;
+				});
+			};
+			if (name == "function_constant" && kind() == TokenKind::Identifier
+				&& lookahead().kind == TokenKind::RParen && namesBoolConstant(std::string(current().text))) {
+				identifier = std::string(advance().text);
+			} else if (name == "user" || name == "depth") {
 				if (kind() != TokenKind::Identifier) {
 					throw CompileError("attribute \"" + name + "\" needs an identifier, found "
 						+ std::string(tokenKindName(kind())));
