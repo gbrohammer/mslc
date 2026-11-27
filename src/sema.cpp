@@ -5811,10 +5811,14 @@ namespace {
 	}
 
 	static std::string builtinCalleeName(const std::string& name) {
-		constexpr std::string_view prefix = "metal::";
-		if (name.compare(0, prefix.size(), prefix) == 0
-			&& name.find("::", prefix.size()) == std::string::npos) {
-			return name.substr(prefix.size());
+		// metal::fast and metal::precise declare the math functions again, differing from metal's only in
+		// the precision Apple allows them; each is lowered as the one in metal, which meets both.
+		for (std::string_view prefix : { std::string_view("metal::fast::"), std::string_view("metal::precise::"),
+				std::string_view("metal::") }) {
+			if (name.compare(0, prefix.size(), prefix) == 0
+				&& name.find("::", prefix.size()) == std::string::npos) {
+				return name.substr(prefix.size());
+			}
 		}
 		return name;
 	}
