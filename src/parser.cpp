@@ -5456,8 +5456,23 @@ Parameter Parser::parseParameter(const std::string& helperName) {
 			throw CompileError(what + "is in the " + addressSpaceName(param.type.addressSpace)
 				+ " address space, which a helper function does not take yet");
 		}
-		if (at(TokenKind::LBracket)) {
-			throw CompileError(what + "has an attribute, which only an entry point's parameter can have");
+		// Apple ignores the attributes of a helper's parameters ([[stage_in]], [[buffer(n)]] and the rest
+		// only mean something on an entry point's), but still requires a binding attribute to suit the
+		// parameter's type: "type 'float' is not valid for attribute 'buffer'" (macOS 27.2.1).
+		if (at(TokenKind::LBracket) && lookahead().kind == TokenKind::LBracket) {
+			parseAttributeList([&](const std::string& name, std::optional<uint32_t>, const std::string&) {
+				const Type& type = param.type;
+				const bool suits = name == "buffer"
+					? (type.isPointer || param.isReference)
+						&& (type.addressSpace == AddressSpace::Device || type.addressSpace == AddressSpace::Constant)
+					: name == "texture" ? type.isTexture()
+					: name == "sampler" ? type.resource == ResourceKind::Sampler
+					: true;
+				if (!suits) {
+					throw CompileError(what + "has an attribute \"" + name + "\", which its type "
+						+ typeName(type) + " does not suit");
+				}
+			});
 		}
 		recordObjectType(param.name, param.type);
 		return param;
