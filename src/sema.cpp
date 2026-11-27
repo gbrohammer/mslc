@@ -2892,6 +2892,7 @@ namespace {
 		Id emitAtomicCall(const Expression& expression);
 		Id emitAtomicCompareExchange(const Expression& expression);
 		Id emitSelectCall(const Expression& expression);
+		Id emitAsTypeCall(const Expression& expression);
 		void emitBarrierCall(const Expression& expression);
 		Id emitMathBuiltin(const MathBuiltin& builtin, const std::vector<ExpressionPtr>& arguments);
 		Id emitConstruct(const Expression& expression);
@@ -6030,6 +6031,10 @@ namespace {
 			return emitSelectCall(expression);
 		}
 
+		if (name == "as_type") {
+			return emitAsTypeCall(expression);
+		}
+
 		const MathBuiltin* builtin = findMathBuiltin(name);
 		if (!builtin) {
 			throw CompileError("function \"" + expression.left->name + "\" is not a builtin mslc "
@@ -6044,6 +6049,39 @@ namespace {
 	// vector operands applies to every lane (a numeric scalar converts as in an if).
 	// The operands are one type, or a scalar beside a vector, which is broadcast;
 	// two scalars of different types are ambiguous there, and so are they here.
+	// as_type<T>(x): x's bits as a T (Metal Shading Language 6.13.2). Both are scalars or vectors of the same
+	// size, possibly of different component counts (as_type<ushort2>(1u)); a bool has no bits to give.
+	Id Emitter::emitAsTypeCall(const Expression& expression) {
+		const Expression& callee = *expression.left;
+		if (callee.templateArguments.size() != 1 || !callee.templateArguments.front().isType) {
+			throw CompileError("as_type takes one template argument, the type to reinterpret as");
+		}
+		if (expression.arguments.size() != 1) {
+			throw CompileError("as_type takes one argument, the value to reinterpret");
+		}
+		const Type& target = callee.templateArguments.front().type;
+		if (target.isPointer || target.arrayLength || !target.namedType.empty() || target.isMatrix()) {
+			throw CompileError("as_type reinterprets a scalar or a vector, not a " + typeName(target));
+		}
+		const Id toType = declaredTypeOf(target);
+		const Id value = emitExpression(*expression.arguments.front());
+		const Id fromType = _builder.typeOf(value);
+		if (_types.matrixInfo(fromType) || _types.bitWidth(fromType) == 0 || _types.bitWidth(toType) == 0
+			|| _types.isBool(fromType) || _types.isBool(toType)) {
+			throw CompileError("as_type reinterprets a numeric scalar or vector");
+		}
+		const uint32_t fromBits = _types.bitWidth(fromType) * _types.vectorWidth(fromType);
+		const uint32_t toBits = _types.bitWidth(toType) * _types.vectorWidth(toType);
+		if (fromBits != toBits) {
+			throw CompileError("as_type needs a type of the same size: " + std::to_string(fromBits / 8)
+				+ " bytes to " + std::to_string(toBits / 8) + " (" + typeName(target) + ")");
+		}
+		if (fromType == toType) {
+			return value;
+		}
+		return _builder.emitTyped(spirv::OpBitcast, toType, { value });
+	}
+
 	Id Emitter::emitSelectCall(const Expression& expression) {
 		if (expression.arguments.size() != 3) {
 			throw CompileError("select takes 3 arguments, and this call passes "
@@ -6216,6 +6254,11 @@ namespace {
 		}
 		// validateHelpers checked the calls of a plain helper by name (arity, declared above, defined);
 		// an instance's calls are checked by resolving them.
+		// The library's as_type<T>(x), when the file declares nothing of that name, is lowered as a builtin.
+		if (call.left->hasTemplateArguments && set.empty() && templates.empty()
+			&& builtinCalleeName(call.left->name) == "as_type") {
+			return nullptr;
+		}
 		if (!templates.empty() || call.left->hasTemplateArguments || set.size() > 1
 			|| (isInstance(_helper) && !set.empty())) {
 			return resolveOverload(call, set, templates, adl, prepared);

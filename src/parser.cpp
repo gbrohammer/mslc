@@ -7924,10 +7924,16 @@ ExpressionPtr Parser::parsePrimary() {
 
 		// "f<float, 3>(x)": the "<" after a function template's name opens its arguments. A name that
 		// a block declares (a local, a using declaration) is not looked up as the template.
+		// The library's as_type<T>(x) is one too, unless the file declares a function template of that name.
+		const auto libraryTemplate = [&](const std::string& each) {
+			return (each == "as_type" || each == "metal::as_type") && !_unit.functionTemplates.count(each);
+		};
 		const bool templateId = lookahead(spelledTokens).kind == TokenKind::Less
 			&& !(spelledTokens == 1 && blockName(std::string(current().text)))
 			&& (_unit.functionTemplates.count(resolved) || std::any_of(alternatives.begin(), alternatives.end(),
-				[&](const std::string& each) { return _unit.functionTemplates.count(each) != 0; }));
+				[&](const std::string& each) { return _unit.functionTemplates.count(each) != 0; })
+				|| libraryTemplate(resolved)
+				|| std::any_of(alternatives.begin(), alternatives.end(), libraryTemplate));
 
 		// A name that is also an MSL builtin is a plain identifier here. Whether
 		// it is the builtin or a parameter that shadows one is a question about
