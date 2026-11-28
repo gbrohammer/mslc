@@ -157,4 +157,8 @@ uint64_t sizeofType(const Type& type, const TranslationUnit& unit) {
 	return layoutOf(type, unit, 0).size;
 }
 
+uint32_t alignofType(const Type& type, const TranslationUnit& unit) {
+	return layoutOf(type, unit, 0).alignment;
+}
+
 }

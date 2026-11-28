@@ -35,5 +35,7 @@ VectorLayout memberLayout(const Type& type);
 // Throws a CompileError for a type with no size here (a texture or sampler, an empty or
 // undeclared struct, void), so a refusal stands in for a guess.
 uint64_t sizeofType(const Type& type, const TranslationUnit& unit);
+// What alignof gives the same type: a struct's is the largest of its members'.
+uint32_t alignofType(const Type& type, const TranslationUnit& unit);
 
 }

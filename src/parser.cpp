@@ -2615,10 +2615,6 @@ void Parser::parseStructBody(StructDecl& decl) {
 				throw CompileError("the member \"" + field.name + "\" of \"" + decl.name
 					+ "\" is an array of array<T, N>, which is not lowered");
 			}
-			if (field.type.isStdArray && field.type.isPointer) {
-				throw CompileError("the member \"" + field.name + "\" of \"" + decl.name
-					+ "\" is a pointer to array<T, N>, which is not lowered");
-			}
 			if (field.type.isStdArray ? false : parseArrayDimensions(field.type)) {
 				throw CompileError("the array member \"" + field.name + "\" of \"" + decl.name
 					+ "\" needs a length: a member cannot be an array of unknown size");
@@ -5478,7 +5474,10 @@ Parameter Parser::parseParameter(const std::string& helperName) {
 		return param;
 	}
 
-	if (param.type.isStdArray) {
+	// A device or constant pointer to array<T, N> is a buffer like any other pointer (Tint passes the buffer
+	// sizes Dawn keeps as "const device array<uint, N>*"); an array<T, N> by value is not lowered.
+	if (param.type.isStdArray && !(param.type.isPointer
+		&& (param.type.addressSpace == AddressSpace::Device || param.type.addressSpace == AddressSpace::Constant))) {
 		throw CompileError("parameter \"" + param.name + "\" is an array<T, N> of an entry point, which is not "
 			"lowered; put the array in a struct, which a buffer holds");
 	}
@@ -5565,7 +5564,8 @@ ParameterAttributes Parser::parseParameterAttributes() {
 FieldAttributes Parser::parseFieldAttributes() {
 	FieldAttributes attributes;
 
-	parseAttributeList([&](const std::string& name, std::optional<uint32_t> argument,
+	// Consecutive lists combine, as in C++: Tint writes [[user(locn0)]] [[center_no_perspective]].
+	const auto attribute = [&](const std::string& name, std::optional<uint32_t> argument,
 		const std::string& identifier) {
 		if (name == "depth") {
 			if (attributes.depthMode) {
@@ -5630,7 +5630,10 @@ FieldAttributes Parser::parseFieldAttributes() {
 		} else {
 			throw CompileError("unsupported attribute \"" + name + "\" on a struct field");
 		}
-	});
+	};
+	do {
+		parseAttributeList(attribute);
+	} while (at(TokenKind::LBracket) && lookahead().kind == TokenKind::LBracket);
 
 	// A field that is an output only under a condition has no counterpart in SPIR-V; a sample mask has one,
 	// since a mask of every sample changes nothing.

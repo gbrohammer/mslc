@@ -834,9 +834,26 @@ std::vector<Id> TypeTable::storageTypesFor(const std::string& name, const std::v
 		if (field.arrayLength) {
 			// Only the array wrappers differ between the forms: a laid-out array
 			// carries ArrayStride, and the element is the same type in both.
-			const std::vector<uint32_t> strides = arrayStrides(field);
 			std::vector<uint32_t> lengths { *field.arrayLength };
 			lengths.insert(lengths.end(), field.innerArrayLengths.begin(), field.innerArrayLengths.end());
+			std::vector<uint32_t> strides;
+			if (field.namedType.empty()) {
+				strides = arrayStrides(field);
+			} else {
+				// an array of structs steps by the struct's size, which ends on its alignment
+				Type element = field;
+				element.arrayLength.reset();
+				element.innerArrayLengths.clear();
+				uint64_t stride = sizeofType(element, _unit);
+				strides.resize(lengths.size());
+				for (size_t dimension = lengths.size(); dimension-- > 0;) {
+					if (stride > UINT32_MAX) {
+						throw CompileError("an array member is larger than 4 GiB, which a buffer offset cannot hold");
+					}
+					strides[dimension] = static_cast<uint32_t>(stride);
+					stride *= lengths[dimension];
+				}
+			}
 			Id element = types[i];
 			for (size_t dimension = 0; dimension < lengths.size(); ++dimension) {
 				element = arrayElement(element);
@@ -1479,9 +1496,32 @@ bool TypeTable::structMembersFor(const std::string& name, std::vector<Id>& outTy
 	uint32_t alignment = 1;
 
 	for (const StructField& field: decl->fields) {
+		// A member that is a struct (or an array of one) holds the struct's laid-out form, the one an
+		// array of it in a buffer has, at the struct's own size and alignment: Metal lays a nested struct
+		// out whole. Tint puts Dawn's uniforms in such members.
 		if (!field.type.isPointer && !field.type.namedType.empty()) {
-			throw CompileError("struct \"" + decl->name + "\" has a field whose type is itself "
-				"a struct, which mslc cannot represent yet (\"" + field.name + "\")");
+			Id nested = arrayElementStruct(field.type.namedType);
+			if (nested == InvalidId) {
+				throw CompileError("the member \"" + field.name + "\" of \"" + decl->name + "\" has the type \""
+					+ field.type.namedType + "\", which is not a struct this source declares");
+			}
+			const uint64_t nestedSize = sizeofType(field.type, _unit);
+			if (nestedSize > UINT32_MAX) {
+				throw CompileError("struct \"" + decl->name + "\" is larger than 4 GiB, which a buffer offset cannot hold");
+			}
+			const uint32_t nestedAlignment = alignofType(field.type, _unit);
+			if (field.type.arrayLength) {
+				for (auto inner = field.type.innerArrayLengths.rbegin(); inner != field.type.innerArrayLengths.rend(); ++inner) {
+					nested = array(nested, *inner);
+				}
+				nested = array(nested, *field.type.arrayLength);
+			}
+			outTypes.push_back(nested);
+			offset = (offset + nestedAlignment - 1) / nestedAlignment * nestedAlignment;
+			outOffsets.push_back(static_cast<uint32_t>(offset));
+			offset += nestedSize;
+			alignment = std::max(alignment, nestedAlignment);
+			continue;
 		}
 
 		if (field.type.arrayLength && (field.type.isPacked || field.type.scalar == ScalarKind::Bool)) {
