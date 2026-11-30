@@ -915,8 +915,8 @@ What ANGLE's GLSL-to-MSL output needed, and what is approximated:
   too (Metal leaves it undefined).
 - `get_num_samples()` has no Vulkan builtin: it is a specialization constant at SpecId 0x40003 (default 1), listed
   in the reflection as `"sample_count_spec_id"`. The host has to set it to the pipeline's rasterizationSamples;
-  indium does not do that yet, so ANGLE's alpha-to-coverage emulation (the only reader seen) computes its mask
-  for one sample on a multisampled target.
+  indium does (darling-metal passes the key, indium 5bdbce1, test `sample-count`). A host that does not leaves
+  it at 1, so ANGLE's alpha-to-coverage emulation (the only reader seen) computes its mask for one sample.
 - `unpack_{s,u}norm{4x8,2x16}_to_float` are the GLSL.std.450 instructions; the `_to_half` forms and the pack
   functions are not lowered.
 - Parser: a block-scope `using T = type;`, `make_unsigned(_t)`, `make_signed(_t)`, `conditional(_t)`,
