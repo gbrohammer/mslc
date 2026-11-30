@@ -922,3 +922,40 @@ What ANGLE's GLSL-to-MSL output needed, and what is approximated:
 - Parser: a block-scope `using T = type;`, `make_unsigned(_t)`, `make_signed(_t)`, `conditional(_t)`,
   `numeric_limits<T>::min()/max()/lowest()` for float, half and integers up to 32 bits, and hexadecimal float
   literals. A file-scope `using T = ...;` is still refused.
+
+## Metal standard library functions: what is lowered and what is not (sweep, 2026-11-30)
+
+Compared against the free functions of the Metal Shading Language Specification's common, integer, relational,
+math, matrix, geometric, compute/fragment and pack/unpack sections, and against what Tint's MSL writer
+(`lang/msl/writer/printer/printer.cc`, `raise/builtin_polyfill.cc`) and ANGLE's translator (`msl/EmitMetal.cpp`,
+`ProgramPrelude.cpp`) emit.
+
+Lowered (✓ = added in this sweep, read back on lavapipe against the host with negative controls):
+- common: clamp, mix, saturate, sign, smoothstep, step
+- math: abs, acos, asin, atan, atan2, ceil, cos, exp, exp2, floor, fma, fmod, fract, log, log2, pow, rint, round,
+  rsqrt, sin, sqrt, tan, trunc, min, max; ✓ sinh, cosh, tanh, asinh, acosh, atanh, powr, ldexp, frexp, modf
+  (frexp and modf write their reference argument: a variable, member or element in thread memory, not a vector
+  component); `metal::precise::` and `metal::fast::` spellings resolve to these
+- geometric: cross, distance, dot, length, normalize, reflect, refract; ✓ faceforward, length_squared
+- matrix: ✓ determinant (half computed in float), transpose
+- relational: all, any, select; ✓ isnan, isinf
+- integer: abs, min, max, clamp; ✓ clz, ctz (32 for 0, as Metal), popcount, reverse_bits, extract_bits,
+  insert_bits — 32-bit int and uint only
+- pack/unpack: unpack_{s,u}norm{4x8,2x16}_to_float; ✓ pack_float_to_{s,u}norm{4x8,2x16} with ties to even spelled
+  out (RoundEven). lavapipe's GLSL Round also rounds ties to even, so only a truncating mutant shows on it; a
+  driver whose Round goes away from zero would differ without the explicit RoundEven.
+- fragment/compute: dfdx, dfdy, fwidth, discard_fragment, get_num_samples (specialization constant)
+
+Not lowered, and emitted by Tint or ANGLE only with features Chromium's Skia and WebGL paths do not use:
+- simd_* and quad_* (WGSL subgroups, Tint), get_sample_position (ANGLE, GLSL ES 3.2 sample variables), addsat and
+  madsat (Tint's subgroup matrix and saturating-arithmetic extensions)
+- the bit functions on char, short and long
+
+Not lowered, and not emitted by either (refused with "not a builtin mslc recognises"):
+- math: copysign, cospi, sinpi, tanpi, acospi, asinpi, atanpi, atan2pi, divide, exp10, log10, fabs, fdim, fmax, fmin,
+  fmax3, fmin3, fmedian3, ilogb, nextafter, sincos
+- integer: absdiff, addsat, hadd, rhadd, mad24, madhi, madsat, max3, min3, median3, mul24, mulhi, rotate, subsat
+- relational: isfinite, isnormal, isordered, isunordered, not, signbit
+- geometric: distance_squared
+- pack/unpack: the _to_half unpack forms, unpack_unorm4x8_srgb_*, unpack_unorm10a2_*, unpack_unorm565_*,
+  pack_half_to_*, pack_float_to_srgb_unorm4x8, pack_float_to_unorm10a2, pack_float_to_unorm565
