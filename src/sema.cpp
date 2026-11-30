@@ -2963,6 +2963,7 @@ namespace {
 		Id emitAtomicCompareExchange(const Expression& expression);
 		Id emitSelectCall(const Expression& expression);
 		Id emitAllAnyCall(const Expression& expression, bool all);
+		Id emitUnpackCall(const Expression& expression, const std::string& name);
 		Id emitAsTypeCall(const Expression& expression);
 		void emitBarrierCall(const Expression& expression);
 		Id emitMathBuiltin(const MathBuiltin& builtin, const std::vector<ExpressionPtr>& arguments);
@@ -6109,6 +6110,11 @@ namespace {
 			return emitAllAnyCall(expression, name == "all");
 		}
 
+		if (name == "unpack_snorm4x8_to_float" || name == "unpack_unorm4x8_to_float"
+			|| name == "unpack_snorm2x16_to_float" || name == "unpack_unorm2x16_to_float") {
+			return emitUnpackCall(expression, name);
+		}
+
 		if (name == "as_type") {
 			return emitAsTypeCall(expression);
 		}
@@ -6175,6 +6181,34 @@ namespace {
 				"lower it for a scalar or a numeric vector");
 		}
 		return _builder.emitTyped(all ? spirv::OpAll : spirv::OpAny, _types.scalar(ScalarKind::Bool), { value });
+	}
+
+	// unpack_{s,u}norm{4x8,2x16}_to_float(uint): the lanes of a packed uint as normalised floats, which GLSL.std.450
+	// defines alike (an snorm lane is max(c / 127, -1) or max(c / 32767, -1), a unorm one c / 255 or c / 65535,
+	// the first lane in the low bits). The _to_half forms and the pack functions are not lowered.
+	Id Emitter::emitUnpackCall(const Expression& expression, const std::string& name) {
+		if (expression.arguments.size() != 1) {
+			throw CompileError(name + " takes 1 argument, and this call passes " + std::to_string(expression.arguments.size()));
+		}
+		const Id value = emitExpression(*expression.arguments[0]);
+		const Id type = _builder.typeOf(value);
+		if (_types.vectorWidth(type) != 1 || _types.bitWidth(type) != 32 || _types.isFloat(type) || _types.isBool(type)) {
+			throw CompileError(name + " takes a uint");
+		}
+		const Id packed = _types.isSignedInt(type)
+			? _builder.emitTyped(spirv::OpBitcast, _types.scalar(ScalarKind::UInt), { value }) : value;
+		constexpr uint32_t kUnpackSnorm2x16 = 60, kUnpackUnorm2x16 = 61, kUnpackSnorm4x8 = 63, kUnpackUnorm4x8 = 64;
+		const bool four = name.find("4x8") != std::string::npos;
+		const bool snorm = name.find("snorm") != std::string::npos;
+		const uint32_t instruction = four ? (snorm ? kUnpackSnorm4x8 : kUnpackUnorm4x8)
+			: (snorm ? kUnpackSnorm2x16 : kUnpackUnorm2x16);
+		if (_glslSet == InvalidId) {
+			std::vector<uint32_t> setName;
+			spirv::Builder::appendString(setName, "GLSL.std.450");
+			_glslSet = _builder.emitDecl(spirv::OpExtInstImport, setName);
+		}
+		return _builder.emitTyped(spirv::OpExtInst, _types.vector(ScalarKind::Float, four ? 4 : 2),
+			{ _glslSet, instruction, packed });
 	}
 
 	Id Emitter::emitSelectCall(const Expression& expression) {
