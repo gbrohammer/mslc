@@ -2993,6 +2993,9 @@ namespace {
 		Id emitSelectCall(const Expression& expression);
 		Id emitAllAnyCall(const Expression& expression, bool all);
 		Id emitUnpackCall(const Expression& expression, const std::string& name);
+		std::optional<Id> emitLibraryCall(const Expression& expression, const std::string& name);
+		Id glslInstruction(uint32_t instruction, Id resultType, const std::vector<Id>& operands);
+		void storeToPlace(const Expression& place, Id value, const std::string& what);
 		Id emitAsTypeCall(const Expression& expression);
 		void emitBarrierCall(const Expression& expression);
 		Id emitMathBuiltin(const MathBuiltin& builtin, const std::vector<ExpressionPtr>& arguments);
@@ -6142,6 +6145,10 @@ namespace {
 			return emitAllAnyCall(expression, name == "all");
 		}
 
+		if (const std::optional<Id> library = emitLibraryCall(expression, name)) {
+			return *library;
+		}
+
 		if (name == "get_num_samples") {
 			if (!expression.arguments.empty()) {
 				throw CompileError("get_num_samples takes no arguments");
@@ -6229,6 +6236,256 @@ namespace {
 				"lower it for a scalar or a numeric vector");
 		}
 		return _builder.emitTyped(all ? spirv::OpAll : spirv::OpAny, _types.scalar(ScalarKind::Bool), { value });
+	}
+
+	Id Emitter::glslInstruction(uint32_t instruction, Id resultType, const std::vector<Id>& operands) {
+		if (_glslSet == InvalidId) {
+			std::vector<uint32_t> setName;
+			spirv::Builder::appendString(setName, "GLSL.std.450");
+			_glslSet = _builder.emitDecl(spirv::OpExtInstImport, setName);
+		}
+		std::vector<uint32_t> words { _glslSet, instruction };
+		words.insert(words.end(), operands.begin(), operands.end());
+		return _builder.emitTyped(spirv::OpExtInst, resultType, words);
+	}
+
+	// The out argument of modf and frexp, which Metal takes as a thread reference: a variable, a member or an
+	// element, not a vector's component (Apple refuses a reference to one too).
+	void Emitter::storeToPlace(const Expression& place, Id value, const std::string& what) {
+		if (place.kind != ExpressionKind::Identifier && place.kind != ExpressionKind::Member
+			&& place.kind != ExpressionKind::Index) {
+			throw CompileError(what + " has to be a variable, a member or an element");
+		}
+		if (place.kind == ExpressionKind::Member && !structOf(*place.left)) {
+			throw CompileError(what + " is a vector's component, which a reference cannot bind");
+		}
+		requireStorable(place);
+		const Expression& root = storeRoot(place);
+		if (readOnlyRoot(root)) {
+			throw CompileError(what + " is in the constant address space or declared const");
+		}
+		const Id address = emitPlaceAddress(place);
+		const Id pointee = valueTypeAt(address);
+		if (_builder.typeOf(value) != pointee) {
+			throw CompileError(what + " has to be of the type the function writes, exactly: a thread reference "
+				"does not convert");
+		}
+		const auto storageClass = _types.storageClassOf(_builder.typeOf(address));
+		if (storageClass && *storageClass == spirv::StorageClass::PhysicalStorageBuffer) {
+			throw CompileError(what + " is in device memory, and Metal's parameter is a thread reference");
+		}
+		_builder.emit(spirv::OpStore, { address, value });
+	}
+
+	// The library functions beyond the componentwise table: matrices (determinant, transpose), classification
+	// (isnan, isinf), ldexp and the two with an out reference (frexp, modf), the integer bit functions (clz, ctz,
+	// popcount, reverse_bits, extract_bits, insert_bits), length_squared and the pack_float_to_* functions. Each
+	// follows Metal's definition; the comments say where SPIR-V's differs and how that is closed.
+	std::optional<Id> Emitter::emitLibraryCall(const Expression& expression, const std::string& name) {
+		static const std::set<std::string> kNames = { "determinant", "transpose", "isnan", "isinf", "ldexp", "frexp",
+			"modf", "clz", "ctz", "popcount", "reverse_bits", "extract_bits", "insert_bits", "length_squared",
+			"pack_float_to_snorm4x8", "pack_float_to_unorm4x8", "pack_float_to_snorm2x16", "pack_float_to_unorm2x16" };
+		if (!kNames.count(name)) {
+			return std::nullopt;
+		}
+		const std::vector<ExpressionPtr>& arguments = expression.arguments;
+		const size_t arity = name == "insert_bits" ? 4 : name == "extract_bits" ? 3
+			: (name == "ldexp" || name == "frexp" || name == "modf") ? 2 : 1;
+		if (arguments.size() != arity) {
+			throw CompileError(name + " takes " + std::to_string(arity) + " argument" + (arity == 1 ? "" : "s")
+				+ ", and this call passes " + std::to_string(arguments.size()));
+		}
+		const Id value = emitExpression(*arguments[0]);
+		const Id type = _builder.typeOf(value);
+		const uint32_t width = _types.vectorWidth(type);
+		const Id component = width > 1 ? _types.componentOf(type) : type;
+		const uint32_t bits = _types.bitWidth(type);
+		const bool isFloat = _types.isFloat(type) && !_types.matrixInfo(type);
+		const bool isInteger = !_types.isFloat(type) && !_types.isBool(type) && bits > 0 && !_types.matrixInfo(type);
+		const auto withWidth = [&](ScalarKind kind) {
+			return width > 1 ? _types.vector(kind, width) : _types.scalar(kind);
+		};
+		const auto splat = [&](Id scalarConstant, Id vectorType) {
+			return width > 1 ? _builder.emitDeclTyped(spirv::OpConstantComposite, vectorType,
+				std::vector<uint32_t>(width, scalarConstant)) : scalarConstant;
+		};
+
+		if (name == "determinant" || name == "transpose") {
+			const auto* matrix = _types.matrixInfo(type);
+			if (!matrix || !isFloatKind(matrix->scalar)) {
+				throw CompileError(name + " takes a float or half matrix");
+			}
+			if (name == "transpose") {
+				return _builder.emitTyped(spirv::OpTranspose, _types.matrix(matrix->scalar, matrix->rows, matrix->columns),
+					{ value });
+			}
+			if (matrix->columns != matrix->rows) {
+				throw CompileError("determinant takes a square matrix");
+			}
+			constexpr uint32_t kDeterminant = 33;
+			if (matrix->scalar == ScalarKind::Half) {
+				// Computed in float and narrowed: GLSL.std.450's Determinant is only sure to take 32 bits.
+				const Id wide = _types.matrix(ScalarKind::Float, matrix->columns, matrix->rows);
+				std::vector<uint32_t> columns;
+				const Id wideColumn = _types.vector(ScalarKind::Float, matrix->rows);
+				for (uint32_t c = 0; c < matrix->columns; ++c) {
+					const Id column = _builder.emitTyped(spirv::OpCompositeExtract, matrix->column, { value, c });
+					columns.push_back(convert(column, matrix->column, wideColumn));
+				}
+				const Id widened = _builder.emitTyped(spirv::OpCompositeConstruct, wide, columns);
+				const Id result = glslInstruction(kDeterminant, _types.scalar(ScalarKind::Float), { widened });
+				return convert(result, _types.scalar(ScalarKind::Float), _types.scalar(ScalarKind::Half));
+			}
+			return glslInstruction(kDeterminant, _types.scalar(matrix->scalar), { value });
+		}
+
+		if (name == "length_squared") {
+			if (!isFloat || width < 2) {
+				throw CompileError("length_squared takes a float or half vector");
+			}
+			return _builder.emitTyped(spirv::OpDot, component, { value, value });
+		}
+
+		if (name == "isnan" || name == "isinf") {
+			if (!isFloat) {
+				throw CompileError(name + " takes a float or half scalar or vector");
+			}
+			return _builder.emitTyped(name == "isnan" ? spirv::OpIsNan : spirv::OpIsInf, withWidth(ScalarKind::Bool),
+				{ value });
+		}
+
+		if (name == "ldexp" || name == "frexp" || name == "modf") {
+			if (!isFloat || bits > 32) {
+				throw CompileError(name + " takes a float or half scalar or vector");
+			}
+			if (name == "ldexp") {
+				Id exponent = emitExpression(*arguments[1]);
+				const Id exponentType = _builder.typeOf(exponent);
+				const Id wanted = withWidth(ScalarKind::Int);
+				if (exponentType != wanted) {
+					if (_types.vectorWidth(exponentType) != width || _types.isFloat(exponentType)
+						|| _types.isBool(exponentType)) {
+						throw CompileError("ldexp's exponent is an int with as many components as its value");
+					}
+					exponent = convert(exponent, exponentType, wanted);
+				}
+				constexpr uint32_t kLdexp = 53;
+				return glslInstruction(kLdexp, type, { value, exponent });
+			}
+			// ModfStruct and FrexpStruct return both results; the second goes to the out reference.
+			const bool isModf = name == "modf";
+			const Id second = isModf ? type : withWidth(ScalarKind::Int);
+			const Id pair = _builder.emitDecl(spirv::OpTypeStruct, { type, second });
+			constexpr uint32_t kModfStruct = 36;
+			constexpr uint32_t kFrexpStruct = 52;
+			const Id both = glslInstruction(isModf ? kModfStruct : kFrexpStruct, pair, { value });
+			const Id result = _builder.emitTyped(spirv::OpCompositeExtract, type, { both, 0u });
+			const Id out = _builder.emitTyped(spirv::OpCompositeExtract, second, { both, 1u });
+			storeToPlace(*arguments[1], out, "the second argument of " + name);
+			return result;
+		}
+
+		if (name.rfind("pack_float_to_", 0) == 0) {
+			// Metal: each lane clamped to [0, 1] or [-1, 1], scaled to 255, 127, 65535 or 32767 and rounded to the
+			// nearest integer, ties to even (rint); the first lane in the low bits. GLSL.std.450's Pack* leave the
+			// tie open, so the rounding is spelled out.
+			const bool four = name.find("4x8") != std::string::npos;
+			const bool snorm = name.find("snorm") != std::string::npos;
+			const uint32_t lanes = four ? 4 : 2;
+			if (!isFloat || width != lanes || bits != 32) {
+				throw CompileError(name + " takes a float" + std::to_string(lanes));
+			}
+			const float scale = four ? (snorm ? 127.0f : 255.0f) : (snorm ? 32767.0f : 65535.0f);
+			const auto floatConstant = [&](float f) {
+				uint32_t word = 0;
+				std::memcpy(&word, &f, sizeof word);
+				return _builder.emitDeclTyped(spirv::OpConstant, _types.scalar(ScalarKind::Float), { word });
+			};
+			constexpr uint32_t kRoundEven = 2;
+			constexpr uint32_t kNClamp = 81;
+			const Id low = splat(floatConstant(snorm ? -1.0f : 0.0f), type);
+			const Id high = splat(floatConstant(1.0f), type);
+			const Id clamped = glslInstruction(kNClamp, type, { value, low, high });
+			const Id scaled = _builder.emitTyped(spirv::OpVectorTimesScalar, type, { clamped, floatConstant(scale) });
+			const Id rounded = glslInstruction(kRoundEven, type, { scaled });
+			const Id asInt = _builder.emitTyped(spirv::OpConvertFToS, withWidth(ScalarKind::Int), { rounded });
+			const Id asUint = _builder.emitTyped(spirv::OpBitcast, withWidth(ScalarKind::UInt), { asInt });
+			const uint32_t laneBits = four ? 8 : 16;
+			const Id mask = _builder.emitDeclTyped(spirv::OpConstant, _uintType, { (1u << laneBits) - 1u });
+			Id packed = InvalidId;
+			for (uint32_t lane = 0; lane < lanes; ++lane) {
+				Id part = _builder.emitTyped(spirv::OpCompositeExtract, _uintType, { asUint, lane });
+				part = _builder.emitTyped(spirv::OpBitwiseAnd, _uintType, { part, mask });
+				if (lane) {
+					part = _builder.emitTyped(spirv::OpShiftLeftLogical, _uintType,
+						{ part, _builder.emitDeclTyped(spirv::OpConstant, _uintType, { lane * laneBits }) });
+					packed = _builder.emitTyped(spirv::OpBitwiseOr, _uintType, { packed, part });
+				} else {
+					packed = part;
+				}
+			}
+			return packed;
+		}
+
+		// The integer bit functions, on 32-bit integers (SPIR-V's bit instructions take other widths only with
+		// capabilities Vulkan does not promise).
+		if (!isInteger || bits != 32) {
+			throw CompileError(name + " takes int or uint scalars or vectors (32-bit integers are lowered)");
+		}
+		const bool isSigned = _types.isSignedInt(type);
+		const Id uintType = withWidth(ScalarKind::UInt);
+		const auto uintConstant = [&](uint32_t v) {
+			return splat(_builder.emitDeclTyped(spirv::OpConstant, _uintType, { v }), uintType);
+		};
+		const auto asUint = [&](Id v) { return isSigned ? _builder.emitTyped(spirv::OpBitcast, uintType, { v }) : v; };
+		const auto fromUint = [&](Id v) { return isSigned ? _builder.emitTyped(spirv::OpBitcast, type, { v }) : v; };
+		if (name == "popcount") {
+			return _builder.emitTyped(spirv::OpBitCount, type, { value });
+		}
+		if (name == "reverse_bits") {
+			return _builder.emitTyped(spirv::OpBitReverse, type, { value });
+		}
+		if (name == "clz" || name == "ctz") {
+			// FindUMsb and FindILsb give -1 for 0, where Metal counts all 32 bits: clz(x) = 31 - FindUMsb(x) and
+			// ctz(x) = FindILsb(x), each 32 for 0.
+			const Id bits32 = asUint(value);
+			constexpr uint32_t kFindILsb = 73;
+			constexpr uint32_t kFindUMsb = 75;
+			const Id zero = uintConstant(0);
+			const Id isZero = _builder.emitTyped(spirv::OpIEqual, withWidth(ScalarKind::Bool), { bits32, zero });
+			Id counted = InvalidId;
+			if (name == "clz") {
+				const Id msb = glslInstruction(kFindUMsb, uintType, { bits32 });
+				counted = _builder.emitTyped(spirv::OpISub, uintType, { uintConstant(31), msb });
+			} else {
+				counted = glslInstruction(kFindILsb, uintType, { bits32 });
+			}
+			const Id result = _builder.emitTyped(spirv::OpSelect, uintType, { isZero, uintConstant(32), counted });
+			return fromUint(result);
+		}
+		// extract_bits(x, offset, bits) and insert_bits(base, insert, offset, bits): offset and bits are uint;
+		// a signed x is sign extended, as Metal and OpBitFieldSExtract both do. bits 0 gives 0 (extract) or
+		// base (insert); offset + bits past 32 is undefined in both.
+		const size_t first = name == "insert_bits" ? 2 : 1;
+		std::vector<Id> counts;
+		for (size_t i = first; i < first + 2; ++i) {
+			const Id count = emitExpression(*arguments[i]);
+			const Id countType = _builder.typeOf(count);
+			if (_types.vectorWidth(countType) != 1 || _types.isFloat(countType) || _types.isBool(countType)
+				|| _types.bitWidth(countType) == 0) {
+				throw CompileError(name + "'s offset and bit count are uint scalars");
+			}
+			counts.push_back(convert(count, countType, _uintType));
+		}
+		if (name == "extract_bits") {
+			return _builder.emitTyped(isSigned ? spirv::OpBitFieldSExtract : spirv::OpBitFieldUExtract, type,
+				{ value, counts[0], counts[1] });
+		}
+		Id insert = emitExpression(*arguments[1]);
+		if (_builder.typeOf(insert) != type) {
+			insert = convertImplicit(insert, type);
+		}
+		return _builder.emitTyped(spirv::OpBitFieldInsert, type, { value, insert, counts[0], counts[1] });
 	}
 
 	// unpack_{s,u}norm{4x8,2x16}_to_float(uint): the lanes of a packed uint as normalised floats, which GLSL.std.450
