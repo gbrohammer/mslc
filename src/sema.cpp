@@ -2932,6 +2932,7 @@ namespace {
 		Id emitAtomicCall(const Expression& expression);
 		Id emitAtomicCompareExchange(const Expression& expression);
 		Id emitSelectCall(const Expression& expression);
+		Id emitAllAnyCall(const Expression& expression, bool all);
 		Id emitAsTypeCall(const Expression& expression);
 		void emitBarrierCall(const Expression& expression);
 		Id emitMathBuiltin(const MathBuiltin& builtin, const std::vector<ExpressionPtr>& arguments);
@@ -6071,6 +6072,10 @@ namespace {
 			return emitSelectCall(expression);
 		}
 
+		if (name == "all" || name == "any") {
+			return emitAllAnyCall(expression, name == "all");
+		}
+
 		if (name == "as_type") {
 			return emitAsTypeCall(expression);
 		}
@@ -6120,6 +6125,23 @@ namespace {
 			return value;
 		}
 		return _builder.emitTyped(spirv::OpBitcast, toType, { value });
+	}
+
+	// all(v) and any(v): whether every lane, or some lane, of a bool vector holds. Apple's library declares
+	// them for boolN; a scalar bool or a numeric vector is refused rather than converted.
+	Id Emitter::emitAllAnyCall(const Expression& expression, bool all) {
+		const char* name = all ? "all" : "any";
+		if (expression.arguments.size() != 1) {
+			throw CompileError(std::string(name) + " takes 1 argument, and this call passes "
+				+ std::to_string(expression.arguments.size()));
+		}
+		const Id value = emitExpression(*expression.arguments[0]);
+		const Id type = _builder.typeOf(value);
+		if (_types.vectorWidth(type) < 2 || !_types.isBool(_types.componentOf(type))) {
+			throw CompileError(std::string(name) + " takes a bool vector (bool2, bool3 or bool4); mslc does not "
+				"lower it for a scalar or a numeric vector");
+		}
+		return _builder.emitTyped(all ? spirv::OpAll : spirv::OpAny, _types.scalar(ScalarKind::Bool), { value });
 	}
 
 	Id Emitter::emitSelectCall(const Expression& expression) {
