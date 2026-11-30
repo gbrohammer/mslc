@@ -959,3 +959,12 @@ Not lowered, and not emitted by either (refused with "not a builtin mslc recogni
 - geometric: distance_squared
 - pack/unpack: the _to_half unpack forms, unpack_unorm4x8_srgb_*, unpack_unorm10a2_*, unpack_unorm565_*,
   pack_half_to_*, pack_float_to_srgb_unorm4x8, pack_float_to_unorm10a2, pack_float_to_unorm565
+
+## Dual-source blending ([[index(n)]], 2026-11-30)
+
+`[[color(0)]] [[index(0)]]` and `[[color(0)]] [[index(1)]]` on fragment outputs are two Output variables at
+Location 0 with Index 0 and 1 (Tint writes WGSL's `@blend_src` this way). Refused: `[[index]]` beside any
+other colour attachment, an index other than 0 or 1, index 1 without index 0, a repeated pair, and `[[index]]`
+on anything but a fragment output. Not checked here, as it is a pipeline matter: Vulkan's
+`maxFragmentDualSrcAttachments` (1 on most drivers) limits a dual-source pipeline to one colour attachment.
+A lavapipe draw blending `src * ONE + dst * SRC1_COLOR` (and `SRC1_ALPHA`) checked the result.

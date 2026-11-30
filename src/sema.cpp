@@ -12804,6 +12804,9 @@ namespace {
 			const StructField& field = decl.fields[index];
 			const std::string what = "field \"" + field.name + "\" of \"" + decl.name + "\"";
 
+			if (field.attributes.blendIndex) {
+				throw CompileError(what + " has [[index(n)]], which is only valid on a fragment output's [[color(0)]]");
+			}
 			if (field.attributes.depthMode) {
 				throw CompileError(what + " has [[depth]], which is only valid on a fragment output");
 			}
@@ -12998,12 +13001,24 @@ namespace {
 	std::vector<StageVariable> Emitter::declareFragmentOutputs(const StructDecl& decl) {
 		constexpr uint32_t maxColorAttachments = 8;
 		std::vector<StageVariable> variables;
-		std::set<uint32_t> used;
+		std::set<std::pair<uint32_t, uint32_t>> used;
 		bool hasDepth = false;
 		bool hasSampleMask = false;
 
 		for (const StructField& field: decl.fields) {
 			const std::string what = "field \"" + field.name + "\" of \"" + decl.name + "\"";
+			// [[index(i)]]: dual-source blending, which Metal has for colour attachment 0 only, inputs 0 and 1.
+			if (field.attributes.blendIndex) {
+				if (!field.attributes.colorIndex || *field.attributes.colorIndex != 0) {
+					throw CompileError(what + " has [[index(" + std::to_string(*field.attributes.blendIndex)
+						+ ")]], which is only valid beside [[color(0)]]: dual-source blending blends into colour "
+						"attachment 0");
+				}
+				if (*field.attributes.blendIndex > 1) {
+					throw CompileError(what + " has [[index(" + std::to_string(*field.attributes.blendIndex)
+						+ ")]]; a dual-source blending input is 0 or 1");
+				}
+			}
 
 			if (field.attributes.depthMode) {
 				if (field.attributes.colorIndex || field.attributes.position || field.attributes.pointSize
@@ -13082,8 +13097,10 @@ namespace {
 				throw CompileError(what + " is [[color(" + std::to_string(index) + ")]], and Apple's "
 					"compiler allows indices 0 to 7");
 			}
-			if (!used.insert(index).second) {
-				throw CompileError(what + " reuses [[color(" + std::to_string(index) + ")]]");
+			const uint32_t blend = field.attributes.blendIndex.value_or(0);
+			if (!used.insert({ index, blend }).second) {
+				throw CompileError(what + " reuses [[color(" + std::to_string(index) + ")]]"
+					+ (blend ? " [[index(1)]]" : ""));
 			}
 
 			Type carried = field.type;
@@ -13096,6 +13113,16 @@ namespace {
 			variables.push_back(variable);
 			_builder.emit(spirv::OpDecorate, { variables.back().variable,
 				static_cast<uint32_t>(spirv::Decoration::Location), index });
+			// Both inputs of dual-source blending are at Location 0, told apart by Index; the second is what
+			// the blend factors SRC1_* read.
+			if (field.attributes.blendIndex) {
+				_builder.emit(spirv::OpDecorate, { variables.back().variable,
+					static_cast<uint32_t>(spirv::Decoration::Index), *field.attributes.blendIndex });
+			}
+		}
+		if (used.count({ 0, 1 }) && !used.count({ 0, 0 })) {
+			throw CompileError("struct \"" + decl.name + "\" has [[color(0)]] [[index(1)]] and no [[color(0)]] "
+				"[[index(0)]]; dual-source blending needs both");
 		}
 
 		return variables;
@@ -13186,7 +13213,7 @@ namespace {
 		const Type* output = nullptr;
 		if (const StructDecl* decl = structValue(returned)) {
 			for (const StructField& field: decl->fields) {
-				if (field.attributes.colorIndex == index) {
+				if (field.attributes.colorIndex == index && field.attributes.blendIndex.value_or(0) == 0) {
 					output = &field.type;
 				}
 			}

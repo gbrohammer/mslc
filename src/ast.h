@@ -531,6 +531,8 @@ struct FieldAttributes {
 
 	// [[color(n)]]: the field is colour attachment n of a fragment output.
 	std::optional<uint32_t> colorIndex;
+	// [[index(i)]] beside [[color(0)]]: the dual-source blending input i (0 or 1) of that attachment.
+	std::optional<uint32_t> blendIndex;
 	std::optional<DepthMode> depthMode;
 	bool sampleMask = false;
 
