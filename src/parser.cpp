@@ -2576,13 +2576,19 @@ void Parser::parseStructBody(StructDecl& decl) {
 		// "float x, y;" : each declarator after the first starts from the type
 		// before the first one's stars, and has its own attributes.
 		Type base;
-		const Type shared = parseType(false, false, &base);
+		// A texture or sampler member is read so that lowerPointerForms can pass the struct holding it
+		// member by member (Tint's struct of module-scope variables holds a fragment shader's textures); the
+		// emitter refuses any other use of such a struct.
+		const Type shared = parseType(true, false, &base);
 		for (bool first = true;; first = false) {
 			StructField field;
 			field.type = shared;
 			if (!first) {
 				field.type = base;
 				parseDeclaratorStars(field.type);
+			}
+			if (field.type.resource != ResourceKind::None && field.type.isPointer) {
+				throw CompileError("a pointer to a texture or sampler is not lowered (in \"" + decl.name + "\")");
 			}
 			if (field.type.isAtomic && !field.type.isPointer) {
 				throw CompileError("an atomic member of a struct (\"" + decl.name + "\") is not lowered yet; "
@@ -2624,6 +2630,19 @@ void Parser::parseStructBody(StructDecl& decl) {
 			// attribute list opens with two, which is what tells them apart.
 			if (at(TokenKind::LBracket) && lookahead().kind == TokenKind::LBracket) {
 				field.attributes = parseFieldAttributes();
+			}
+			// A texture crossing a stage boundary is not a thing; the attribute is refused as before.
+			if (field.type.resource != ResourceKind::None && (field.attributes.position || field.attributes.attributeIndex
+				|| field.attributes.interpolation != Interpolation::None || field.attributes.colorIndex
+				|| field.attributes.depthMode || field.attributes.sampleMask || field.attributes.pointSize
+				|| field.attributes.userName || field.attributes.functionConstant)) {
+				throw CompileError("the member \"" + field.name + "\" of \"" + decl.name + "\" is a texture or sampler "
+					"type with a stage attribute; mslc takes a texture or sampler as an entry point parameter, or as a "
+					"member of a struct passed to helpers by value");
+			}
+			if (field.type.resource != ResourceKind::None && (field.type.arrayLength || field.type.isStdArray)) {
+				throw CompileError("the member \"" + field.name + "\" of \"" + decl.name + "\" is an array of textures "
+					"or samplers, which is not lowered");
 			}
 			decl.fields.push_back(std::move(field));
 			if (!match(TokenKind::Comma)) {

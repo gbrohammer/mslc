@@ -140,8 +140,8 @@ namespace {
 	// Structs with a pointer member, held by value
 	//
 
-	// A struct with a pointer member and no field that crosses a stage boundary, which the emitter's own
-	// diagnostics are about.
+	// A struct with a pointer, texture or sampler member and no field that crosses a stage boundary, which
+	// the emitter's own diagnostics are about.
 	bool isCarrier(const StructDecl& decl) {
 		bool pointer = false;
 		for (const StructField& field: decl.fields) {
@@ -151,7 +151,7 @@ namespace {
 				|| attributes.userName || attributes.functionConstant) {
 				return false;
 			}
-			pointer = pointer || field.type.isPointer;
+			pointer = pointer || field.type.isPointer || field.type.resource != ResourceKind::None;
 		}
 		return pointer;
 	}
@@ -165,6 +165,16 @@ namespace {
 		}
 		const auto found = carriers.find(type.namedType);
 		return found == carriers.end() ? nullptr : found->second;
+	}
+
+	// What a carrier holds, for a diagnostic.
+	std::string holds(const StructDecl& decl) {
+		for (const StructField& field: decl.fields) {
+			if (field.type.isPointer) {
+				return "a pointer";
+			}
+		}
+		return "a texture or sampler";
 	}
 
 	// What a name of a carrier stands for: one expression per member, in declaration order.
@@ -202,7 +212,7 @@ namespace {
 				members->decl = decl;
 				for (const StructField& field: decl->fields) {
 					if (field.type.arrayLength && !field.type.isPointer) {
-						throw CompileError("the struct \"" + decl->name + "\" holds a pointer and the array \""
+						throw CompileError("the struct \"" + decl->name + "\" holds " + holds(*decl) + " and the array \""
 							+ field.name + "\"; mslc passes such a struct to a helper member by member, and an "
 							"array member is not one parameter");
 					}
@@ -443,7 +453,7 @@ namespace {
 			if (expression.kind == ExpressionKind::Identifier) {
 				if (const std::shared_ptr<Members> members = lookup(expression.name)) {
 					throw CompileError("\"" + expression.name + "\" of the struct \"" + members->decl->name + "\", which "
-						"holds a pointer, is used as a whole value" + at(expression.line) + "; mslc lowers such a "
+						"holds " + holds(*members->decl) + ", is used as a whole value" + at(expression.line) + "; mslc lowers such a "
 						"struct only where a member is read or it is passed to a helper");
 				}
 				return;
@@ -479,7 +489,7 @@ namespace {
 						});
 					if (!takes) {
 						throw CompileError("\"" + argument->name + "\" of the struct \"" + members->decl->name
-							+ "\", which holds a pointer, is passed to something other than a helper's parameter of "
+							+ "\", which holds " + holds(*members->decl) + ", is passed to something other than a helper's parameter of "
 							"that struct" + at(expression.line) + "; mslc passes such a struct member by member");
 					}
 					for (size_t k = 0; k < members->decl->fields.size(); ++k) {

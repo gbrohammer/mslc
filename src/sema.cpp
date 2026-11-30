@@ -1506,6 +1506,13 @@ bool TypeTable::structMembersFor(const std::string& name, std::vector<Id>& outTy
 	if (!decl) {
 		return false;
 	}
+	for (const StructField& field: decl->fields) {
+		if (field.type.resource != ResourceKind::None) {
+			throw CompileError("the struct \"" + name + "\" holds the " + typeName(field.type) + " \"" + field.name
+				+ "\"; mslc lowers such a struct only as a local built from names and passed by value to helpers, "
+				"member by member, as Tint's struct of module-scope variables is");
+		}
+	}
 
 	uint64_t offset = 0;
 	uint32_t alignment = 1;
@@ -1639,6 +1646,13 @@ Id TypeTable::valueStruct(const std::string& name) {
 	const StructDecl* decl = _unit.findStruct(name);
 	if (!decl) {
 		return InvalidId;
+	}
+	for (const StructField& field: decl->fields) {
+		if (field.type.resource != ResourceKind::None) {
+			throw CompileError("the struct \"" + name + "\" holds the " + typeName(field.type) + " \"" + field.name
+				+ "\"; mslc lowers such a struct only as a local built from names and passed by value to helpers, "
+				"member by member, as Tint's struct of module-scope variables is");
+		}
 	}
 	_valueStructs.emplace(name, InvalidId);
 	std::vector<Id> fieldTypes;

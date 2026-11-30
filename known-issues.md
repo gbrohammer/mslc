@@ -866,7 +866,8 @@ anything else stays an error. Checked by lavapipe read-backs (scratch harness, n
 shaders run as kernels and of a layout kernel, against host references, with two compiler mutants and a host
 data shift as negative controls (all three fired).
 
-- A struct with a pointer member, held by value (Tint's struct of module-scope variables): a helper's parameter
+- A struct with a pointer, texture or sampler member, held by value (Tint's struct of module-scope variables,
+  which holds a fragment shader's textures and samplers): a helper's parameter
   of it becomes one parameter per member named `param.member`, an argument one argument per member, and a thread
   local of it built from a braced list giving every member a name, `&name` or a member of another such struct
   (or copied from another one) stands for those expressions wherever a member is read. Refused: using such a value
@@ -888,4 +889,12 @@ data shift as negative controls (all three fired).
 
 Not done: a `thread` pointer stored anywhere but such a struct, pointer values (comparison, arithmetic,
 reassignment), `device`/`constant` pointer members of a struct used as a value outside these shapes.
+
+Texture and sampler struct members (2026-11-30): the parser reads them (not as arrays, pointers or with a stage
+attribute) only so the rewrite above can take such a struct apart; the emitter refuses every other use of a
+struct holding one (a stage_in field, an argument buffer such as `constant S& s [[buffer(0)]]`, a local not
+built from names) with "the struct ... holds the texture2d<float> ...". `sizeof` of such a struct counts 8 bytes
+per handle, as before. A lavapipe draw with the Skia fragment shader msl-5bde853e6005f492 (four textures and
+samplers in the struct, sampled with bias through a switch) checked that each texture is sampled with its own
+sampler; permuted descriptors and a compiler mutant that routes each member to the next one of its type fail.
 
