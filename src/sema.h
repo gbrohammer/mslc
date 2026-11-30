@@ -45,6 +45,8 @@ private:
 	std::map<std::pair<spirv::StorageClassValue, spirv::Id>, spirv::Id> _pointers;
 	std::map<std::string, spirv::Id> _structs;
 	std::map<std::string, spirv::Id> _valueStructs;
+	// The member types of each value struct, as declared: a nested struct is its value form.
+	std::map<std::string, std::vector<spirv::Id>> _valueStructMembers;
 	std::map<std::string, spirv::Id> _elementStructs;
 	// The size in bytes of each array-element struct, which is the stride an
 	// array of that struct steps by.

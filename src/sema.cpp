@@ -1139,7 +1139,22 @@ bool TypeTable::structForm(spirv::Id type, StructForm& out) {
 	out.name = *name;
 	out.value.clear();
 	structMembersFor(out.name, out.value, offsets, size);
-	out.declared = laidOut ? storageTypesFor(out.name, out.value) : out.value;
+	if (laidOut) {
+		out.declared = storageTypesFor(out.name, out.value);
+	} else {
+		// The value form holds a nested struct as that struct's value form, not its laid-out one. An empty
+		// struct's placeholder member is no member of the source's, so it is left out as before.
+		out.declared = out.value;
+		const auto members = _valueStructMembers.find(out.name);
+		const StructDecl* decl = _unit.findStruct(out.name);
+		if (members != _valueStructMembers.end() && decl && decl->fields.size() == out.declared.size()) {
+			for (size_t i = 0; i < decl->fields.size(); ++i) {
+				if (!decl->fields[i].type.isPointer && !decl->fields[i].type.namedType.empty()) {
+					out.declared[i] = members->second[i];
+				}
+			}
+		}
+	}
 	return true;
 }
 
@@ -1659,6 +1674,7 @@ Id TypeTable::valueStruct(const std::string& name) {
 
 	// Value structs need no buffer layout decorations.
 	_valueStructs[name] = id;
+	_valueStructMembers[name] = fieldTypes;
 	return id;
 }
 
@@ -3200,6 +3216,9 @@ namespace {
 
 			if (from.declared[i] != to.declared[i] && _types.arrayElement(from.declared[i]) != InvalidId) {
 				member = convertArray(member, from.declared[i], to.declared[i]);
+			} else if (from.declared[i] != to.declared[i] && _types.structNameOf(from.declared[i], nullptr)) {
+				// A nested struct converts between its own forms, member by member.
+				member = convert(member, from.declared[i], to.declared[i]);
 			} else if (from.declared[i] != to.declared[i] && _types.isBool(from.value[i])) {
 				// A bool member is bytes in the laid-out form and a bool in the value
 				// form, whichever way the copy goes.
@@ -4407,10 +4426,10 @@ namespace {
 
 		outFieldType = declaredTypeOf(current);
 		const bool arrayInBuffer = fromBuffer || binding.storageClass == spirv::StorageClass::PhysicalStorageBuffer;
-		if ((current.arrayLength || current.isPointer) && arrayInBuffer) {
+		if ((current.arrayLength || current.isPointer || (!current.namedType.empty() && memberOwner)) && arrayInBuffer) {
 			// A struct in a buffer holds its array with a stride, which is another type than the
-			// local's, and a pointer as a buffer pointer; the member's type in the laid-out
-			// struct is what the chain points at.
+			// local's, a pointer as a buffer pointer, and a nested struct in its laid-out form; the
+			// member's type in the laid-out struct is what the chain points at.
 			TypeTable::StructForm form;
 			if (!memberOwner || !_types.structForm(_types.namedStruct(memberOwner->name), form)) {
 				throw CompileError("an array member in a buffer has no laid-out struct to take its type from");
