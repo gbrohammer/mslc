@@ -480,6 +480,9 @@ constexpr uint32_t kImageOperandsOffset = 0x10;
 	// SpecIds 0 to 2 are the workgroup size and indium numbers function constants from 3 up to 131075, so
 	// these start beyond that.
 	constexpr uint32_t kGridSizeSpecializationID = 0x40000;
+	// The SpecId of get_num_samples(): Vulkan has no builtin for the render target's sample count, so the host
+	// sets it (rasterizationSamples) when it creates the pipeline. It defaults to 1.
+	constexpr uint32_t kSampleCountSpecializationID = 0x40003;
 
 	// The SpecIds of a function constant [[function_constant(n)]]: its value at this plus n, and a bool that the
 	// host sets when it gives the constant a value at the other plus n. Threadgroup argument lengths take the
@@ -2682,6 +2685,10 @@ namespace {
 			const std::string& constant);
 		Id emitIsFunctionConstantDefined(const Expression& call);
 		std::string functionConstantsJson();
+		// get_num_samples(): one specialization constant for the module, and the functions that read it.
+		Id _sampleCount = InvalidId;
+		std::set<const FunctionDecl*> _sampleCountReaders;
+		bool readsSampleCount();
 		std::vector<const FunctionDecl*> functionsCalledBy(const Expression& call);
 		void declareLocalSampler(const VariableDeclaration& declaration);
 		void bindResourceAlias(const VariableDeclaration& declaration, const Type* declared);
@@ -6124,6 +6131,22 @@ namespace {
 
 		if (name == "all" || name == "any") {
 			return emitAllAnyCall(expression, name == "all");
+		}
+
+		if (name == "get_num_samples") {
+			if (!expression.arguments.empty()) {
+				throw CompileError("get_num_samples takes no arguments");
+			}
+			if (_entryPoint->stage != Stage::Fragment) {
+				throw CompileError("get_num_samples is available in a fragment function only");
+			}
+			if (_sampleCount == InvalidId) {
+				_sampleCount = _builder.emitDeclTyped(spirv::OpSpecConstant, _uintType, { 1u });
+				_builder.emit(spirv::OpDecorate, { _sampleCount, static_cast<uint32_t>(spirv::Decoration::SpecId),
+					kSampleCountSpecializationID });
+			}
+			_sampleCountReaders.insert(_helper ? _helper : _entryPoint);
+			return _sampleCount;
 		}
 
 		if (name == "unpack_snorm4x8_to_float" || name == "unpack_unorm4x8_to_float"
@@ -10179,6 +10202,25 @@ namespace {
 	}
 
 	// The reflection of the function constants the entry point reads, itself or in a function it reaches, by index.
+	// Whether the entry point, or a function it reaches, reads get_num_samples().
+	bool Emitter::readsSampleCount() {
+		std::set<const FunctionDecl*> reached { _entryPoint };
+		std::vector<const FunctionDecl*> pending { _entryPoint };
+		while (!pending.empty()) {
+			const FunctionDecl* function = pending.back();
+			pending.pop_back();
+			if (_sampleCountReaders.count(function)) {
+				return true;
+			}
+			for (const FunctionDecl* callee: _functionCallees[function]) {
+				if (reached.insert(callee).second) {
+					pending.push_back(callee);
+				}
+			}
+		}
+		return false;
+	}
+
 	std::string Emitter::functionConstantsJson() {
 		std::map<uint32_t, std::string> byIndex;
 		std::set<const FunctionDecl*> reached { _entryPoint };
@@ -15177,6 +15219,9 @@ namespace {
 				document += "\t\t\t\"grid_size_spec_ids\": [" + std::to_string(kGridSizeSpecializationID) + ", "
 					+ std::to_string(kGridSizeSpecializationID + 1) + ", "
 					+ std::to_string(kGridSizeSpecializationID + 2) + "],\n";
+			}
+			if (readsSampleCount()) {
+				document += "\t\t\t\"sample_count_spec_id\": " + std::to_string(kSampleCountSpecializationID) + ",\n";
 			}
 			const std::string functionConstants = functionConstantsJson();
 			if (!functionConstants.empty()) {
