@@ -364,6 +364,28 @@ std::vector<Token> tokenize(std::string_view source, bool lenient) {
 				while (i < size && std::isxdigit(static_cast<unsigned char>(source[i]))) {
 					++i;
 				}
+				// A hexadecimal float, as 0x1.0p-24f: hex digits, an optional fraction and a binary exponent,
+				// which C++17 requires (ANGLE writes one).
+				size_t probe = i;
+				if (probe < size && source[probe] == '.') {
+					++probe;
+					while (probe < size && std::isxdigit(static_cast<unsigned char>(source[probe]))) {
+						++probe;
+					}
+				}
+				if (probe < size && (source[probe] == 'p' || source[probe] == 'P')) {
+					size_t exponent = probe + 1;
+					if (exponent < size && (source[exponent] == '+' || source[exponent] == '-')) {
+						++exponent;
+					}
+					if (exponent < size && std::isdigit(static_cast<unsigned char>(source[exponent]))) {
+						while (exponent < size && std::isdigit(static_cast<unsigned char>(source[exponent]))) {
+							++exponent;
+						}
+						i = exponent;
+						isFloat = true;
+					}
+				}
 			} else {
 				while (i < size && std::isdigit(static_cast<unsigned char>(source[i]))) {
 					++i;
@@ -406,7 +428,7 @@ std::vector<Token> tokenize(std::string_view source, bool lenient) {
 				// A float takes no u, and a hex literal has no f or h suffix: the
 				// f is one of its digits and an h makes no literal.
 				const bool isMisplaced = ((suffix == 'u' || suffix == 'U') && isFloat)
-					|| (isHex && (suffix == 'h' || suffix == 'H'));
+					|| (isHex && !isFloat && (suffix == 'h' || suffix == 'H'));
 				if (isMisplaced) {
 					++i;
 					invalid(InvalidReason::MalformedNumber, start, start);
