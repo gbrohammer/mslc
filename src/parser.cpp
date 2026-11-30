@@ -5790,6 +5790,14 @@ FieldAttributes Parser::parseFieldAttributes() {
 				throw CompileError("[[color]] needs an index");
 			}
 			attributes.colorIndex = argument;
+		} else if (name == "index") {
+			if (!argument) {
+				throw CompileError("[[index]] needs 0 or 1");
+			}
+			if (attributes.blendIndex) {
+				throw CompileError("a struct field has more than one [[index]] attribute");
+			}
+			attributes.blendIndex = argument;
 		} else if (name == "function_constant") {
 			if (identifier.empty()) {
 				throw CompileError("[[function_constant]] on a struct field needs a file-scope bool constant, "
