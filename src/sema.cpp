@@ -10112,6 +10112,8 @@ namespace {
 				return "threads_per_threadgroup";
 			case ParameterAttributes::Builtin::VertexID: return "vertex_id";
 			case ParameterAttributes::Builtin::InstanceID: return "instance_id";
+			case ParameterAttributes::Builtin::BaseVertex: return "base_vertex";
+			case ParameterAttributes::Builtin::BaseInstance: return "base_instance";
 			case ParameterAttributes::Builtin::Position: return "position";
 			case ParameterAttributes::Builtin::FragCoord: return "frag_coord";
 			case ParameterAttributes::Builtin::FrontFacing: return "front_facing";
@@ -10135,6 +10137,8 @@ namespace {
 				return stage == Stage::Kernel;
 			case ParameterAttributes::Builtin::VertexID:
 			case ParameterAttributes::Builtin::InstanceID:
+			case ParameterAttributes::Builtin::BaseVertex:
+			case ParameterAttributes::Builtin::BaseInstance:
 				return stage == Stage::Vertex;
 			case ParameterAttributes::Builtin::FragCoord:
 			case ParameterAttributes::Builtin::FrontFacing:
@@ -10365,6 +10369,14 @@ namespace {
 							return spirv::BuiltIn::VertexIndex;
 						case ParameterAttributes::Builtin::InstanceID:
 							return spirv::BuiltIn::InstanceIndex;
+						// The draw's firstVertex and firstInstance (vertexOffset for an indexed draw), which
+						// Metal's vertex_id and instance_id already include, as the Index forms do.
+						case ParameterAttributes::Builtin::BaseVertex:
+							_types.requireCapability(spirv::Capability::DrawParameters);
+							return spirv::BuiltIn::BaseVertex;
+						case ParameterAttributes::Builtin::BaseInstance:
+							_types.requireCapability(spirv::Capability::DrawParameters);
+							return spirv::BuiltIn::BaseInstance;
 						case ParameterAttributes::Builtin::FragCoord:
 						case ParameterAttributes::Builtin::Position:
 							return spirv::BuiltIn::FragCoord;
@@ -10382,6 +10394,8 @@ namespace {
 				switch (spvBuiltin) {
 					case spirv::BuiltIn::VertexIndex:
 					case spirv::BuiltIn::InstanceIndex:
+					case spirv::BuiltIn::BaseVertex:
+					case spirv::BuiltIn::BaseInstance:
 						typeId = _types.scalar(ScalarKind::UInt);
 						break;
 					// A scalar, unlike the compute ids above: LocalInvocationIndex

@@ -273,6 +273,8 @@ namespace {
 		if (name == "threads_per_threadgroup") { return Builtin::ThreadsPerThreadgroup; }
 		if (name == "vertex_id") { return Builtin::VertexID; }
 		if (name == "instance_id") { return Builtin::InstanceID; }
+		if (name == "base_vertex") { return Builtin::BaseVertex; }
+		if (name == "base_instance") { return Builtin::BaseInstance; }
 		if (name == "position") { return Builtin::Position; }
 		if (name == "frag_coord") { return Builtin::FragCoord; }
 		if (name == "front_facing") { return Builtin::FrontFacing; }
