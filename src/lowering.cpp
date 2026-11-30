@@ -658,8 +658,9 @@ namespace {
 	using ParameterKey = std::pair<const FunctionDecl*, size_t>;
 
 	bool isThreadPointer(const Parameter& parameter) {
+		// A pointer to an array<T, N> (Tint's pointer to a private array) is one too: *p is the array.
 		return parameter.type.isPointer && parameter.type.addressSpace == AddressSpace::Thread
-			&& !parameter.type.arrayLength && parameter.type.resource == ResourceKind::None
+			&& (!parameter.type.arrayLength || parameter.type.isStdArray) && parameter.type.resource == ResourceKind::None
 			&& !parameter.type.isAtomic && !parameter.isReference && !parameter.name.empty();
 	}
 
@@ -897,6 +898,19 @@ void lowerPointerForms(TranslationUnit& unit, bool linkageObject) {
 	lowerArrayPointers(unit);
 	if (!linkageObject) {
 		lowerThreadPointers(unit);
+	}
+	// A thread pointer to array<T, N> that did not become a reference has no lowering: the emitter's thread
+	// pointers point at a caller's elements, not at a whole array.
+	for (const FunctionDecl& function: unit.helpers) {
+		for (const Parameter& parameter: function.parameters) {
+			if (parameter.type.isPointer && parameter.type.isStdArray && parameter.type.arrayLength
+				&& parameter.type.addressSpace != AddressSpace::Device
+				&& parameter.type.addressSpace != AddressSpace::Constant) {
+				throw CompileError("parameter \"" + parameter.name + "\" of \"" + function.name + "\" is a pointer to "
+					"array<T, N>, which mslc lowers only when every call gives it &a (or such a parameter of the caller) "
+					"and the helper uses it only as *p, p[0] or passes it on");
+			}
+		}
 	}
 }
 

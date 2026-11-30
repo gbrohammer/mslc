@@ -881,7 +881,8 @@ data shift as negative controls (all three fired).
   The same holds for an `array<S, 1>` member indexed past its end inside a buffer struct: SPIR-V calls such an
   access chain out of bounds; lavapipe computes the address, as the read-back shows, but a driver that clamps
   or robustness features could differ. Not measured on other drivers.
-- A helper's `thread T *p` (or `T* const p`) that every call gives `&x` or the caller's own such parameter, and
+- A helper's `thread T *p` (or `T* const p`, or a `thread array<T, N>*`, as Tint's struct of module-scope
+  private variables holds) that every call gives `&x` or the caller's own such parameter, and
   that the body uses only as `*p`, `p[0]`, `p->m` or passes on to another such parameter: a `thread T &`
   reference, so `x` itself is written. Not applied to overloaded helpers, to a helper declared more than once
   (a prototype), or in a Linkage object; a helper also given an array keeps its pointer and the `&x` call is
