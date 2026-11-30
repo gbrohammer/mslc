@@ -824,16 +824,19 @@ file-scope `constant` array, a threadgroup local, `size()`, `max_size()`, `empty
 
 Apple accepts, and mslc refuses (each is a loud error):
 
-- `device`, `constant` or `threadgroup` pointers and references to an array (`device array<float,4>* b`), and any
-  `array<T,N>` entry point parameter: a buffer holds the array in a struct (which works).
+- `threadgroup` pointers and references to an array, `device` and `constant` references to one, a by-value
+  `array<T,N>` entry point parameter, and a `device`/`constant` pointer to an array of arrays. A `device` or
+  `constant` pointer to a one-dimensional array (`device array<float,4>* b`, on an entry point or a helper) is
+  lowered as a pointer to its elements (see "Tint (Dawn) pointer forms" below): `(*b)[k]` and `b[0][k]` work,
+  `b[i][k]` for another `i` and any other use of `b` but passing it whole to a helper are refused.
 - `thread array<T,N>*` helper parameters, `array<T,N> a[2]` (an array of them), and a member of that kind.
 - `auto b = a;`, `a.data()`, `a.fill()` (Apple has none), `a == b` (Apple rejects it too), `array<T,0>` (Apple
   gives it the size of one element), a constant index past the end (Apple takes it, as undefined behaviour).
 - `array<T,N>` in a function template signature (class template argument deduction is #341), a `using` alias,
   class template argument deduction (`array a = {1.0f}`: Apple rejects it too).
 - `array<bool,N>` and `array<packed_float3,N>` as a member of a struct that lives in a buffer (the existing
-  array-member layout limit; a struct used only as a local value with one compiles), an array
-  of structs as a member of a struct, brace elision into the array member of a struct (`W w = {1,2}`), and a
+  array-member layout limit; a struct used only as a local value with one compiles), a whole value of a
+  struct with an array of structs as a member (in a buffer it is laid out and reached element by element), brace elision into the array member of a struct (`W w = {1,2}`), and a
   member of a temporary indexed (`mk().a[i]`).
 - A matrix element of an array of matrices written through (`c[1][0][0] = x`, as for a C array).
 - `alignof(array<...>)`; `f().size()`, `f().back()` and the other member calls on anything but a declared
@@ -854,3 +857,35 @@ Apple's value is undefined.
   `Outer<float>` made before `Box<float>`) is refused with "argument types are declared after the template".
   Apple accepts it. The seeds are made in request order and a member template captures its names when the
   struct ends. The message is wrong for this case; the refusal is loud.
+
+## Tint (Dawn) pointer forms (teams-dawn, 2026-11-30)
+
+Chromium's Dawn hands Metal the MSL Tint writes. `src/lowering.cpp` rewrites three pointer forms of it into
+forms the emitter lowers, before the emitter runs; each takes only the shapes it can show are the same, and
+anything else stays an error. Checked by lavapipe read-backs (scratch harness, not committed) of two Dawn vertex
+shaders run as kernels and of a layout kernel, against host references, with two compiler mutants and a host
+data shift as negative controls (all three fired).
+
+- A struct with a pointer member, held by value (Tint's struct of module-scope variables): a helper's parameter
+  of it becomes one parameter per member named `param.member`, an argument one argument per member, and a thread
+  local of it built from a braced list giving every member a name, `&name` or a member of another such struct
+  (or copied from another one) stands for those expressions wherever a member is read. Refused: using such a value
+  whole (assigning, returning, comparing), passing it to anything but a helper parameter of that struct, assigning
+  a name it was built from or declaring that name again while it is in scope, and an array member when it is
+  passed to a helper. A local of it in any other shape is left to the emitter, which refuses it as before ("a
+  pointer field in value struct"). A struct whose fields carry stage attributes is never rewritten. A helper
+  whose parameter is such a struct gets a different signature, so in a Linkage object it exports the split one.
+- A `device` or `constant` pointer to a one-dimensional `array<T, N>`: a pointer to `T`. Indexing past `N` is not
+  checked, as Metal does not check it; Tint declares a runtime-sized buffer as `array<uint, 1>` and relies on that.
+  The same holds for an `array<S, 1>` member indexed past its end inside a buffer struct: SPIR-V calls such an
+  access chain out of bounds; lavapipe computes the address, as the read-back shows, but a driver that clamps
+  or robustness features could differ. Not measured on other drivers.
+- A helper's `thread T *p` (or `T* const p`) that every call gives `&x` or the caller's own such parameter, and
+  that the body uses only as `*p`, `p[0]`, `p->m` or passes on to another such parameter: a `thread T &`
+  reference, so `x` itself is written. Not applied to overloaded helpers, to a helper declared more than once
+  (a prototype), or in a Linkage object; a helper also given an array keeps its pointer and the `&x` call is
+  refused as before.
+
+Not done: a `thread` pointer stored anywhere but such a struct, pointer values (comparison, arithmetic,
+reassignment), `device`/`constant` pointer members of a struct used as a value outside these shapes.
+
