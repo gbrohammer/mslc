@@ -5577,9 +5577,10 @@ Parameter Parser::parseParameter(const std::string& helperName) {
 
 	if (helper) {
 		const std::string what = "parameter \"" + param.name + "\" of helper function \"" + helperName + "\" ";
-		// A device or constant pointer to array<T, N> is a buffer, which lowerPointerForms makes a pointer to T.
+		// A device or constant pointer to array<T, N> is a buffer, which lowerPointerForms makes a pointer to T; a
+		// thread one given &a at every call becomes a reference to the array there (or is refused).
 		const bool bufferOfArray = param.type.isPointer && (param.type.addressSpace == AddressSpace::Device
-			|| param.type.addressSpace == AddressSpace::Constant);
+			|| param.type.addressSpace == AddressSpace::Constant || param.type.addressSpace == AddressSpace::Thread);
 		if (param.type.isStdArray && ((param.type.isPointer && !bufferOfArray) || at(TokenKind::LBracket))) {
 			throw CompileError(what + "is a pointer to or an array of array<T, N>, which is not lowered");
 		}
