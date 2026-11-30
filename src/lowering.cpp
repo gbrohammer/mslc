@@ -13,6 +13,57 @@ namespace mslc {
 
 namespace {
 
+	ExpressionPtr cloneExpression(const Expression& from) {
+		auto to = std::make_unique<Expression>();
+		to->kind = from.kind;
+		to->intValue = from.intValue;
+		to->intKind = from.intKind;
+		to->floatValue = from.floatValue;
+		to->enumName = from.enumName;
+		to->floatIsHalf = from.floatIsHalf;
+		to->boolValue = from.boolValue;
+		to->isSizeof = from.isSizeof;
+		to->name = from.name;
+		to->memberName = from.memberName;
+		to->isDereference = from.isDereference;
+		to->isArrow = from.isArrow;
+		to->besideStdlib = from.besideStdlib;
+		to->overloadNames = from.overloadNames;
+		to->unqualifiedCall = from.unqualifiedCall;
+		to->fileScope = from.fileScope;
+		to->hasTemplateArguments = from.hasTemplateArguments;
+		to->templateArguments = from.templateArguments;
+		to->templateDependent = from.templateDependent;
+		to->namesConcreteStruct = from.namesConcreteStruct;
+		to->binaryOperator = from.binaryOperator;
+		to->compoundOperator = from.compoundOperator;
+		to->unaryOperator = from.unaryOperator;
+		to->constructType = from.constructType;
+		to->line = from.line;
+		to->height = from.height;
+		if (from.left) {
+			to->left = cloneExpression(*from.left);
+		}
+		if (from.right) {
+			to->right = cloneExpression(*from.right);
+		}
+		for (const ExpressionPtr& argument: from.arguments) {
+			to->arguments.push_back(cloneExpression(*argument));
+		}
+		for (const InitializerElement& element: from.elements) {
+			to->elements.push_back({ element.fieldName, cloneExpression(*element.value) });
+		}
+		return to;
+	}
+
+	ExpressionPtr identifier(const std::string& name, size_t line) {
+		auto expression = std::make_unique<Expression>();
+		expression->kind = ExpressionKind::Identifier;
+		expression->name = name;
+		expression->line = line;
+		return expression;
+	}
+
 	bool isAddressOf(const Expression& expression) {
 		return expression.kind == ExpressionKind::Unary && expression.unaryOperator == UnaryOperator::AddressOf;
 	}
@@ -83,6 +134,419 @@ namespace {
 			}
 		}
 		return found;
+	}
+
+	//
+	// Structs with a pointer member, held by value
+	//
+
+	// A struct with a pointer member and no field that crosses a stage boundary, which the emitter's own
+	// diagnostics are about.
+	bool isCarrier(const StructDecl& decl) {
+		bool pointer = false;
+		for (const StructField& field: decl.fields) {
+			const FieldAttributes& attributes = field.attributes;
+			if (attributes.position || attributes.attributeIndex || attributes.interpolation != Interpolation::None
+				|| attributes.colorIndex || attributes.depthMode || attributes.sampleMask || attributes.pointSize
+				|| attributes.userName || attributes.functionConstant) {
+				return false;
+			}
+			pointer = pointer || field.type.isPointer;
+		}
+		return pointer;
+	}
+
+	// A by-value use of a carrier: not a pointer to one, an array of them or a reference.
+	const StructDecl* carrierOf(const TranslationUnit& unit, const Type& type,
+		const std::map<std::string, const StructDecl*>& carriers) {
+		(void)unit;
+		if (type.isPointer || type.arrayLength || type.namedType.empty()) {
+			return nullptr;
+		}
+		const auto found = carriers.find(type.namedType);
+		return found == carriers.end() ? nullptr : found->second;
+	}
+
+	// What a name of a carrier stands for: one expression per member, in declaration order.
+	struct Members {
+		const StructDecl* decl = nullptr;
+		std::vector<const Expression*> values;
+		// The names the values read as pointers (not &x), which must keep their meaning while this is in
+		// use: neither shadowed nor assigned.
+		std::set<std::string> readNames;
+		std::set<std::string> addressedNames;
+	};
+
+	class CarrierRewriter {
+	public:
+		CarrierRewriter(TranslationUnit& unit, const std::map<std::string, const StructDecl*>& carriers)
+			: _unit(unit), _carriers(carriers) {}
+
+		void rewrite(FunctionDecl& function) {
+			_function = &function;
+			_scopes.clear();
+			_scopes.emplace_back();
+			_owned.clear();
+
+			std::vector<Parameter> parameters;
+			for (Parameter& parameter: function.parameters) {
+				// A reference (a buffer of the struct, on an entry point) and an entry point's own parameter
+				// are left to the emitter, as is every use of the struct this does not rewrite.
+				const StructDecl* decl = parameter.isReference || !function.isHelper() ? nullptr
+					: carrierOf(_unit, parameter.type, _carriers);
+				if (!decl) {
+					parameters.push_back(std::move(parameter));
+					continue;
+				}
+				auto members = std::make_shared<Members>();
+				members->decl = decl;
+				for (const StructField& field: decl->fields) {
+					if (field.type.arrayLength && !field.type.isPointer) {
+						throw CompileError("the struct \"" + decl->name + "\" holds a pointer and the array \""
+							+ field.name + "\"; mslc passes such a struct to a helper member by member, and an "
+							"array member is not one parameter");
+					}
+					Parameter split;
+					split.type = field.type;
+					split.name = parameter.name.empty() ? std::string() : parameter.name + "." + field.name;
+					parameters.push_back(split);
+					_owned.push_back(identifier(split.name, function.line));
+					members->values.push_back(_owned.back().get());
+				}
+				if (!parameter.name.empty()) {
+					_scopes.back()[parameter.name] = members;
+				}
+			}
+			function.parameters = std::move(parameters);
+
+			if (function.body) {
+				rewriteStatement(*function.body);
+			}
+			_function = nullptr;
+		}
+
+	private:
+		TranslationUnit& _unit;
+		const std::map<std::string, const StructDecl*>& _carriers;
+		FunctionDecl* _function = nullptr;
+		// A name maps to what it stands for, or to null where a declaration of something else hides it.
+		std::vector<std::map<std::string, std::shared_ptr<Members>>> _scopes;
+		std::vector<ExpressionPtr> _owned;
+
+		std::shared_ptr<Members> lookup(const std::string& name) const {
+			for (auto scope = _scopes.rbegin(); scope != _scopes.rend(); ++scope) {
+				const auto found = scope->find(name);
+				if (found != scope->end()) {
+					return found->second;
+				}
+			}
+			return nullptr;
+		}
+
+		// Whether a name some live carrier reads (or takes the address of, for a declaration) is about to
+		// change meaning.
+		void requireStable(const std::string& name, bool declaration, size_t line) const {
+			for (const auto& scope: _scopes) {
+				for (const auto& [carrier, members]: scope) {
+					if (!members) {
+						continue;
+					}
+					if (members->readNames.count(name) || (declaration && members->addressedNames.count(name))) {
+						throw CompileError("\"" + name + "\" is " + (declaration ? "declared again" : "assigned")
+							+ " while \"" + carrier + "\" of the struct \"" + members->decl->name + "\" holds it"
+							+ at(line) + "; mslc reads such a struct's members as the names it was built from");
+					}
+				}
+			}
+		}
+
+		void rewriteStatement(Statement& statement) {
+			const bool scoped = statement.kind == StatementKind::Compound || statement.kind == StatementKind::For
+				|| statement.kind == StatementKind::If || statement.kind == StatementKind::While
+				|| statement.kind == StatementKind::Switch;
+			if (scoped) {
+				_scopes.emplace_back();
+			}
+
+			if (statement.forInitializer) {
+				declare(*statement.forInitializer, statement.line, nullptr);
+			}
+			for (ExpressionPtr* slot: { &statement.expression, &statement.forCondition, &statement.forIncrement,
+				&statement.whileCondition }) {
+				if (*slot) {
+					rewriteExpression(*slot);
+				}
+			}
+			if (statement.declaration) {
+				bool remove = false;
+				declare(*statement.declaration, statement.line, &remove);
+				if (remove) {
+					// The local stands for its members' expressions, so it declares nothing.
+					statement.kind = StatementKind::Compound;
+					statement.declaration.reset();
+					statement.children.clear();
+				}
+			}
+			for (StatementPtr& child: statement.children) {
+				rewriteStatement(*child);
+			}
+			for (StatementPtr* branch: { &statement.thenBranch, &statement.elseBranch, &statement.forBody,
+				&statement.whileBody }) {
+				if (*branch) {
+					_scopes.emplace_back();
+					rewriteStatement(**branch);
+					_scopes.pop_back();
+				}
+			}
+			for (StatementPtr& child: statement.switchPreamble) {
+				rewriteStatement(*child);
+			}
+			for (SwitchCase& switchCase: statement.switchCases) {
+				for (StatementPtr& child: switchCase.body) {
+					rewriteStatement(*child);
+				}
+			}
+
+			if (scoped) {
+				_scopes.pop_back();
+			}
+		}
+
+		// Which member each element of a braced list gives, when the list gives every member once, by name
+		// or in order; empty otherwise.
+		static std::vector<ExpressionPtr*> givenMembers(const StructDecl& decl, Expression& list) {
+			std::vector<ExpressionPtr*> given(decl.fields.size(), nullptr);
+			size_t next = 0;
+			for (InitializerElement& element: list.elements) {
+				size_t index = next;
+				if (!element.fieldName.empty()) {
+					index = decl.fields.size();
+					for (size_t i = 0; i < decl.fields.size(); ++i) {
+						if (decl.fields[i].name == element.fieldName) {
+							index = i;
+						}
+					}
+				}
+				if (index >= decl.fields.size() || given[index]) {
+					return {};
+				}
+				given[index] = &element.value;
+				next = index + 1;
+			}
+			for (ExpressionPtr* value: given) {
+				if (!value) {
+					return {};
+				}
+			}
+			return given;
+		}
+
+		// A value that means the same wherever a member it gives is read: a name, the address of one, or a
+		// member of another such struct, which is one of those.
+		bool restatable(const Expression& value) const {
+			if (value.kind == ExpressionKind::Identifier) {
+				return !value.fileScope && !lookup(value.name);
+			}
+			if (isAddressOf(value)) {
+				return value.left->kind == ExpressionKind::Identifier && !value.left->fileScope
+					&& !lookup(value.left->name);
+			}
+			return value.kind == ExpressionKind::Member && !value.isArrow
+				&& value.left->kind == ExpressionKind::Identifier && lookup(value.left->name);
+		}
+
+		// A local of a carrier stands for its members' expressions when it is a thread local built from a
+		// braced list of restatable values, or a copy of another one. Any other local of one is left as it
+		// is, and the emitter refuses it as it refuses any value of such a struct.
+		void declare(VariableDeclaration& declaration, size_t line, bool* remove) {
+			const StructDecl* decl = declaration.isReference ? nullptr
+				: carrierOf(_unit, declaration.type, _carriers);
+			std::shared_ptr<Members> source;
+			std::vector<ExpressionPtr*> given;
+			if (decl && remove && declaration.initializer
+				&& (declaration.type.addressSpace == AddressSpace::None
+					|| declaration.type.addressSpace == AddressSpace::Thread)) {
+				Expression& initializer = *declaration.initializer;
+				if (initializer.kind == ExpressionKind::Identifier) {
+					source = lookup(initializer.name);
+					if (source && source->decl != decl) {
+						source = nullptr;
+					}
+				} else if (initializer.kind == ExpressionKind::InitList
+					&& (!initializer.constructType || initializer.constructType->namedType == decl->name)) {
+					given = givenMembers(*decl, initializer);
+					for (ExpressionPtr* value: given) {
+						if (!restatable(**value)) {
+							given.clear();
+							break;
+						}
+					}
+				}
+			}
+
+			if (!source && given.empty()) {
+				if (declaration.initializer) {
+					rewriteExpression(declaration.initializer);
+				}
+				requireStable(declaration.name, true, line);
+				_scopes.back()[declaration.name] = nullptr;
+				return;
+			}
+
+			requireStable(declaration.name, true, line);
+			auto members = std::make_shared<Members>();
+			if (source) {
+				*members = *source;
+			} else {
+				members->decl = decl;
+				for (ExpressionPtr* slot: given) {
+					ExpressionPtr& value = *slot;
+					rewriteExpression(value);
+					if (value->kind == ExpressionKind::Identifier) {
+						members->readNames.insert(value->name);
+					} else {
+						// &x; a member of another carrier was rewritten to one of the two forms.
+						members->addressedNames.insert(value->left->name);
+					}
+					_owned.push_back(std::move(value));
+					members->values.push_back(_owned.back().get());
+				}
+			}
+			_scopes.back()[declaration.name] = members;
+			*remove = true;
+		}
+
+		ExpressionPtr memberValue(const Members& members, const std::string& name, const std::string& field,
+			size_t line) const {
+			for (size_t i = 0; i < members.decl->fields.size(); ++i) {
+				if (members.decl->fields[i].name == field) {
+					ExpressionPtr value = cloneExpression(*members.values[i]);
+					value->line = line;
+					return value;
+				}
+			}
+			throw CompileError("\"" + name + "\" of the struct \"" + members.decl->name + "\" has no member \""
+				+ field + "\"" + at(line));
+		}
+
+		void rewriteExpression(ExpressionPtr& slot) {
+			Expression& expression = *slot;
+
+			if (expression.kind == ExpressionKind::Member && !expression.isArrow
+				&& expression.left->kind == ExpressionKind::Identifier) {
+				if (const std::shared_ptr<Members> members = lookup(expression.left->name)) {
+					slot = memberValue(*members, expression.left->name, expression.memberName, expression.line);
+					return;
+				}
+			}
+
+			if (expression.kind == ExpressionKind::Identifier) {
+				if (const std::shared_ptr<Members> members = lookup(expression.name)) {
+					throw CompileError("\"" + expression.name + "\" of the struct \"" + members->decl->name + "\", which "
+						"holds a pointer, is used as a whole value" + at(expression.line) + "; mslc lowers such a "
+						"struct only where a member is read or it is passed to a helper");
+				}
+				return;
+			}
+
+			if ((expression.kind == ExpressionKind::Assign
+					|| (expression.kind == ExpressionKind::Unary
+						&& (expression.unaryOperator == UnaryOperator::PreIncrement
+							|| expression.unaryOperator == UnaryOperator::PreDecrement
+							|| expression.unaryOperator == UnaryOperator::PostIncrement
+							|| expression.unaryOperator == UnaryOperator::PostDecrement)))
+				&& expression.left && expression.left->kind == ExpressionKind::Identifier) {
+				requireStable(expression.left->name, false, expression.line);
+			}
+
+			if (expression.kind == ExpressionKind::Call) {
+				std::vector<ExpressionPtr> arguments;
+				for (size_t i = 0; i < expression.arguments.size(); ++i) {
+					ExpressionPtr& argument = expression.arguments[i];
+					const std::shared_ptr<Members> members = argument->kind == ExpressionKind::Identifier
+						? lookup(argument->name) : nullptr;
+					if (!members) {
+						rewriteExpression(argument);
+						arguments.push_back(std::move(argument));
+						continue;
+					}
+					const std::vector<FunctionDecl*> callees = calleesOf(_unit, expression);
+					const bool takes = !callees.empty() && std::all_of(callees.begin(), callees.end(),
+						[&](const FunctionDecl* callee) {
+							const Parameter& parameter = callee->parameters[i];
+							return !parameter.isReference && !parameter.type.isPointer && !parameter.type.arrayLength
+								&& parameter.type.namedType == members->decl->name;
+						});
+					if (!takes) {
+						throw CompileError("\"" + argument->name + "\" of the struct \"" + members->decl->name
+							+ "\", which holds a pointer, is passed to something other than a helper's parameter of "
+							"that struct" + at(expression.line) + "; mslc passes such a struct member by member");
+					}
+					for (size_t k = 0; k < members->decl->fields.size(); ++k) {
+						arguments.push_back(memberValue(*members, argument->name, members->decl->fields[k].name,
+							argument->line));
+					}
+				}
+				expression.arguments = std::move(arguments);
+				// The callee's own name is not a value.
+				if (expression.left && expression.left->kind != ExpressionKind::Identifier) {
+					rewriteExpression(expression.left);
+				}
+				return;
+			}
+
+			if (expression.left) {
+				rewriteExpression(expression.left);
+			}
+			if (expression.right) {
+				rewriteExpression(expression.right);
+			}
+			for (ExpressionPtr& argument: expression.arguments) {
+				rewriteExpression(argument);
+			}
+			for (InitializerElement& element: expression.elements) {
+				rewriteExpression(element.value);
+			}
+		}
+	};
+
+	void lowerCarriers(TranslationUnit& unit) {
+		std::map<std::string, const StructDecl*> carriers;
+		for (const StructDecl& decl: unit.structs) {
+			if (isCarrier(decl)) {
+				carriers.emplace(decl.name, &decl);
+			}
+		}
+		if (carriers.empty()) {
+			return;
+		}
+
+		// A helper's parameters change first, so a call's callees are matched by the parameter they had.
+		// The rewriter looks the callees up by the struct's name, and a split parameter has its member's
+		// type, so the matching runs against the declarations as they were: every helper is rewritten after
+		// every body that calls it was. Two passes keep that simple: bodies first, signatures after.
+		std::vector<std::vector<Parameter>> original;
+		for (FunctionDecl& helper: unit.helpers) {
+			std::vector<Parameter> copy;
+			for (const Parameter& parameter: helper.parameters) {
+				copy.push_back(parameter);
+			}
+			original.push_back(std::move(copy));
+		}
+
+		CarrierRewriter rewriter(unit, carriers);
+		std::vector<std::vector<Parameter>> rewritten;
+		for (FunctionDecl& function: unit.functions) {
+			rewriter.rewrite(function);
+		}
+		for (size_t i = 0; i < unit.helpers.size(); ++i) {
+			rewriter.rewrite(unit.helpers[i]);
+			rewritten.push_back(unit.helpers[i].parameters);
+			unit.helpers[i].parameters = original[i];
+		}
+		for (size_t i = 0; i < unit.helpers.size(); ++i) {
+			unit.helpers[i].parameters = std::move(rewritten[i]);
+		}
 	}
 
 	//
@@ -419,6 +883,7 @@ namespace {
 }
 
 void lowerPointerForms(TranslationUnit& unit, bool linkageObject) {
+	lowerCarriers(unit);
 	lowerArrayPointers(unit);
 	if (!linkageObject) {
 		lowerThreadPointers(unit);
