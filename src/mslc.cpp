@@ -1,6 +1,7 @@
 #include "mslc/mslc.h"
 
 #include "lexer.h"
+#include "lowering.h"
 #include "parser.h"
 #include "preprocessor.h"
 #include "sema.h"
@@ -75,7 +76,7 @@ namespace {
 			std::string_view(source, sourceLength), preprocessOptions);
 		mslc::Parser parser(preprocessed.tokens);
 		parser.setSeeds(seeds);
-		const mslc::TranslationUnit unit = [&]() {
+		mslc::TranslationUnit unit = [&]() {
 			try {
 				return parser.parse();
 			} catch (const mslc::CompileError& error) {
@@ -83,6 +84,7 @@ namespace {
 					+ error.what());
 			}
 		}();
+		mslc::lowerPointerForms(unit, kind == ArtifactKind::LinkageObject);
 
 		mslc::spirv::Builder builder;
 		const bool declaresFunctions = !unit.functions.empty() || !unit.helpers.empty();
