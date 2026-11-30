@@ -2408,6 +2408,16 @@ namespace {
 		std::map<std::string, FunctionConstant> _functionConstants;
 		// "constant bool b = is_function_constant_defined(c);": b, and the c it stands for.
 		std::map<std::string, std::string> _functionConstantDefinedAliases;
+		// "constant bool b = c && !d;" over function constants: b is a specialization constant computed from
+		// theirs (OpSpecConstantOp), so it follows the values a pipeline gives them. Declared where first read.
+		struct DerivedConstant {
+			const VariableDeclaration* declaration = nullptr;
+			Id value = InvalidId;
+			ScalarKind kind = ScalarKind::Void;
+			// The function constants it reads, through other derived ones too, for the reflection.
+			std::set<std::string> reads;
+		};
+		std::map<std::string, DerivedConstant> _derivedConstants;
 		// The function constants each function reads in the code emitted for it, and the functions each calls:
 		// an entry point's reflection lists the constants of every function it reaches. A helper is emitted once
 		// for the entry points that share it, so what it reads is kept with it rather than with an entry point.
@@ -2667,6 +2677,9 @@ namespace {
 		void declareFunctionConstantAlias(const VariableDeclaration& declaration, const std::string& read);
 		const std::string* functionConstantNamed(const std::string& name) const;
 		Id functionConstantValue(const std::string& name, bool defined);
+		Id derivedConstantValue(const std::string& name);
+		Id specConstantExpression(const Expression& expression, ScalarKind& kind, std::set<std::string>& reads,
+			const std::string& constant);
 		Id emitIsFunctionConstantDefined(const Expression& call);
 		std::string functionConstantsJson();
 		std::vector<const FunctionDecl*> functionsCalledBy(const Expression& call);
@@ -3452,6 +3465,9 @@ namespace {
 			const auto alias = _functionConstantDefinedAliases.find(expression.name);
 			if (alias != _functionConstantDefinedAliases.end()) {
 				return functionConstantValue(alias->second, true);
+			}
+			if (_derivedConstants.count(expression.name)) {
+				return derivedConstantValue(expression.name);
 			}
 			const auto constant = _constants.find(expression.name);
 			if (constant != _constants.end()) {
@@ -9832,9 +9848,10 @@ namespace {
 		return id;
 	}
 
-	// A [[function_constant(n)]] is recorded here and declared where it is first read. Of the other constants,
-	// only "constant bool b = is_function_constant_defined(c);" may read one, as another name for whether c
-	// is defined: an initialiser computed from a value given at pipeline creation is not folded.
+	// A [[function_constant(n)]] is recorded here and declared where it is first read. Another constant that
+	// reads one is "constant bool b = is_function_constant_defined(c);", another name for whether c is defined,
+	// or a specialization constant computed from it (derivedConstantValue): nothing given at pipeline creation
+	// is folded.
 	void Emitter::declareFunctionConstant(const VariableDeclaration& declaration) {
 		for (const auto& [name, other]: _functionConstants) {
 			if (*other.declaration->functionConstantIndex == *declaration.functionConstantIndex) {
@@ -9855,8 +9872,17 @@ namespace {
 			&& initializer.arguments.size() == 1 && initializer.arguments[0]->kind == ExpressionKind::Identifier
 			&& _functionConstants.count(initializer.arguments[0]->name);
 		if (!alias) {
-			throw CompileError("the constant \"" + declaration.name + "\" is initialised from the function constant \""
-				+ read + "\", and the only such initialiser mslc lowers is is_function_constant_defined(" + read + ")");
+			// Any other initialiser is a specialization constant expression over the function constants,
+			// checked here (in no function) and declared where it is first read.
+			const Type& type = declaration.type;
+			if (type.isPointer || type.arrayLength || type.vectorWidth > 1 || type.isMatrix() || !type.namedType.empty()
+				|| !type.enumName.empty() || !(type.scalar == ScalarKind::Bool || type.scalar == ScalarKind::Int
+					|| type.scalar == ScalarKind::UInt)) {
+				throw CompileError("the constant \"" + declaration.name + "\" is initialised from the function constant \""
+					+ read + "\"; mslc lowers such a constant as a bool, int or uint only");
+			}
+			_derivedConstants[declaration.name].declaration = &declaration;
+			return;
 		}
 		const Type& type = declaration.type;
 		if (type.scalar != ScalarKind::Bool || type.vectorWidth > 1 || type.isPointer || type.arrayLength) {
@@ -9899,6 +9925,249 @@ namespace {
 				kFunctionConstantDefinedSpecializationID + index });
 		}
 		return defined ? constant.defined : constant.value;
+	}
+
+	// A file-scope constant computed from function constants, as one specialization constant: OpSpecConstantOp
+	// over theirs, so a pipeline's values reach it. Its initialiser may use literals, plain integral and bool
+	// constants, function constants, is_function_constant_defined(c), other such constants, !, ~, unary -,
+	// &&, ||, the comparisons, + - *, the bitwise operators, the shifts and ?:. Anything else (a float, a
+	// division, a call) is refused rather than frozen at a default.
+	Id Emitter::derivedConstantValue(const std::string& name) {
+		DerivedConstant& derived = _derivedConstants.at(name);
+		if (derived.value == InvalidId) {
+			if (derived.kind == ScalarKind::UChar) {
+				throw CompileError("the constant \"" + name + "\" is initialised from itself");
+			}
+			derived.kind = ScalarKind::UChar; // in progress
+			const VariableDeclaration& declaration = *derived.declaration;
+			ScalarKind kind = ScalarKind::Void;
+			std::set<std::string> reads;
+			Id value = specConstantExpression(*declaration.initializer, kind, reads, name);
+			const ScalarKind want = declaration.type.scalar;
+			if (kind != want) {
+				const bool integers = (kind == ScalarKind::Int || kind == ScalarKind::UInt)
+					&& (want == ScalarKind::Int || want == ScalarKind::UInt);
+				if (!integers) {
+					throw CompileError("the constant \"" + name + "\" is a " + scalarKindName(want)
+						+ " initialised from a " + scalarKindName(kind) + " expression over function constants, "
+						"which mslc does not convert");
+				}
+				// int and uint share their bits. OpBitcast is not an OpSpecConstantOp opcode under Shader, but
+				// OpIAdd's operands may differ in signedness from its result, so x + 0 is the conversion.
+				value = _builder.emitDeclTyped(spirv::OpSpecConstantOp, _types.scalar(want),
+					{ static_cast<uint32_t>(spirv::OpIAdd), value,
+						_builder.emitDeclTyped(spirv::OpConstant, _types.scalar(want), { 0u }) });
+			}
+			derived.value = value;
+			derived.kind = want;
+			derived.reads = std::move(reads);
+		}
+		std::set<std::string>& readers = _functionConstantReads[_helper ? _helper : _entryPoint];
+		readers.insert(derived.reads.begin(), derived.reads.end());
+		return derived.value;
+	}
+
+	Id Emitter::specConstantExpression(const Expression& expression, ScalarKind& kind, std::set<std::string>& reads,
+		const std::string& constant) {
+		const auto refused = [&](const std::string& what) {
+			return CompileError("the constant \"" + constant + "\" is initialised from function constants with "
+				+ what + ", which mslc does not lower as a specialization constant");
+		};
+		const auto op = [&](ScalarKind result, spirv::Opcode opcode, std::vector<uint32_t> operands) {
+			operands.insert(operands.begin(), static_cast<uint32_t>(opcode));
+			return _builder.emitDeclTyped(spirv::OpSpecConstantOp, _types.scalar(result), operands);
+		};
+		const auto integral = [](ScalarKind k) { return k == ScalarKind::Int || k == ScalarKind::UInt; };
+
+		switch (expression.kind) {
+			case ExpressionKind::BoolLiteral: {
+				kind = ScalarKind::Bool;
+				return expression.boolValue ? _builder.emitDeclTyped(spirv::OpConstantTrue, _boolType, { })
+					: _builder.emitDeclTyped(spirv::OpConstantFalse, _boolType, { });
+			}
+			case ExpressionKind::IntLiteral: {
+				if (expression.intKind != ScalarKind::Int && expression.intKind != ScalarKind::UInt) {
+					throw refused("a 64-bit literal");
+				}
+				kind = expression.intKind;
+				return _builder.emitDeclTyped(spirv::OpConstant, _types.scalar(kind),
+					{ static_cast<uint32_t>(expression.intValue) });
+			}
+			case ExpressionKind::Identifier: {
+				const std::string& name = expression.name;
+				if (_functionConstants.count(name)) {
+					kind = _functionConstants.at(name).declaration->type.scalar;
+					if (kind != ScalarKind::Bool && !integral(kind)) {
+						throw refused("the " + std::string(scalarKindName(kind)) + " function constant \"" + name + "\"");
+					}
+					reads.insert(name);
+					return functionConstantValue(name, false);
+				}
+				const auto alias = _functionConstantDefinedAliases.find(name);
+				if (alias != _functionConstantDefinedAliases.end()) {
+					kind = ScalarKind::Bool;
+					reads.insert(alias->second);
+					return functionConstantValue(alias->second, true);
+				}
+				if (_derivedConstants.count(name)) {
+					const Id value = derivedConstantValue(name);
+					const DerivedConstant& derived = _derivedConstants.at(name);
+					kind = derived.kind;
+					reads.insert(derived.reads.begin(), derived.reads.end());
+					return value;
+				}
+				const auto folded = _folded.find(name);
+				if (folded != _folded.end() && !folded->second.isComposite && folded->second.matrixColumns == 0
+					&& (folded->second.scalar == ScalarKind::Bool || integral(folded->second.scalar))) {
+					kind = folded->second.scalar;
+					return _constants.at(name).id;
+				}
+				throw refused("\"" + name + "\", which is not a bool or 32-bit integer constant declared above it");
+			}
+			case ExpressionKind::Call: {
+				if (expression.left && expression.left->kind == ExpressionKind::Identifier
+					&& builtinCalleeName(expression.left->name) == "__metal_is_function_constant_defined"
+					&& expression.arguments.size() == 1 && expression.arguments[0]->kind == ExpressionKind::Identifier
+					&& _functionConstants.count(expression.arguments[0]->name)) {
+					kind = ScalarKind::Bool;
+					reads.insert(expression.arguments[0]->name);
+					return functionConstantValue(expression.arguments[0]->name, true);
+				}
+				throw refused("a call");
+			}
+			case ExpressionKind::Unary: {
+				ScalarKind operand = ScalarKind::Void;
+				const Id value = specConstantExpression(*expression.left, operand, reads, constant);
+				switch (expression.unaryOperator) {
+					case UnaryOperator::Not:
+						if (operand != ScalarKind::Bool) {
+							// !x of an integer is x == 0.
+							kind = ScalarKind::Bool;
+							return op(kind, spirv::OpIEqual, { value, _builder.emitDeclTyped(spirv::OpConstant,
+								_types.scalar(operand), { 0u }) });
+						}
+						kind = ScalarKind::Bool;
+						return op(kind, spirv::OpLogicalNot, { value });
+					case UnaryOperator::BitNot:
+						if (!integral(operand)) { throw refused("~ of a bool"); }
+						kind = operand;
+						return op(kind, spirv::OpNot, { value });
+					case UnaryOperator::Negate:
+						if (!integral(operand)) { throw refused("- of a bool"); }
+						kind = operand;
+						return op(kind, spirv::OpSNegate, { value });
+					case UnaryOperator::Plus:
+						kind = operand;
+						return value;
+					default:
+						throw refused("this unary operator");
+				}
+			}
+			case ExpressionKind::Binary: {
+				ScalarKind a = ScalarKind::Void;
+				ScalarKind b = ScalarKind::Void;
+				Id left = specConstantExpression(*expression.left, a, reads, constant);
+				Id right = specConstantExpression(*expression.right, b, reads, constant);
+				const BinaryOperator binary = expression.binaryOperator;
+				if (binary == BinaryOperator::LogicalAnd || binary == BinaryOperator::LogicalOr) {
+					if (a != ScalarKind::Bool || b != ScalarKind::Bool) {
+						throw refused("&& or || of a non-bool operand");
+					}
+					kind = ScalarKind::Bool;
+					return op(kind, binary == BinaryOperator::LogicalAnd ? spirv::OpLogicalAnd : spirv::OpLogicalOr,
+						{ left, right });
+				}
+				if (a == ScalarKind::Bool && b == ScalarKind::Bool
+					&& (binary == BinaryOperator::Equal || binary == BinaryOperator::NotEqual)) {
+					kind = ScalarKind::Bool;
+					return op(kind, binary == BinaryOperator::Equal ? spirv::OpLogicalEqual : spirv::OpLogicalNotEqual,
+						{ left, right });
+				}
+				if (!integral(a) || !integral(b)) {
+					throw refused("this operator on a bool");
+				}
+				// The usual arithmetic conversions of two 32-bit integers: unsigned wins, and the bits stay.
+				const ScalarKind common = a == ScalarKind::UInt || b == ScalarKind::UInt ? ScalarKind::UInt : ScalarKind::Int;
+				const bool isUnsigned = common == ScalarKind::UInt;
+				if (binary == BinaryOperator::ShiftLeft || binary == BinaryOperator::ShiftRight) {
+					// A shift has the left operand's type.
+					kind = a;
+					return op(kind, binary == BinaryOperator::ShiftLeft ? spirv::OpShiftLeftLogical
+						: a == ScalarKind::UInt ? spirv::OpShiftRightLogical : spirv::OpShiftRightArithmetic,
+						{ left, right });
+				}
+				// Same bits, other signedness: x + 0 in the common type (see derivedConstantValue).
+				const auto retype = [&](Id value) {
+					return op(common, spirv::OpIAdd, { value,
+						_builder.emitDeclTyped(spirv::OpConstant, _types.scalar(common), { 0u }) });
+				};
+				if (a != common) { left = retype(left); }
+				if (b != common) { right = retype(right); }
+				const auto compare = [&](spirv::Opcode s, spirv::Opcode u) {
+					kind = ScalarKind::Bool;
+					return op(kind, isUnsigned ? u : s, { left, right });
+				};
+				const auto arithmetic = [&](spirv::Opcode opcode) {
+					kind = common;
+					return op(kind, opcode, { left, right });
+				};
+				switch (binary) {
+					case BinaryOperator::Equal: kind = ScalarKind::Bool; return op(kind, spirv::OpIEqual, { left, right });
+					case BinaryOperator::NotEqual: kind = ScalarKind::Bool; return op(kind, spirv::OpINotEqual, { left, right });
+					case BinaryOperator::Less: return compare(spirv::OpSLessThan, spirv::OpULessThan);
+					case BinaryOperator::LessEqual: return compare(spirv::OpSLessThanEqual, spirv::OpULessThanEqual);
+					case BinaryOperator::Greater: return compare(spirv::OpSGreaterThan, spirv::OpUGreaterThan);
+					case BinaryOperator::GreaterEqual: return compare(spirv::OpSGreaterThanEqual, spirv::OpUGreaterThanEqual);
+					case BinaryOperator::Add: return arithmetic(spirv::OpIAdd);
+					case BinaryOperator::Subtract: return arithmetic(spirv::OpISub);
+					case BinaryOperator::Multiply: return arithmetic(spirv::OpIMul);
+					case BinaryOperator::BitAnd: return arithmetic(spirv::OpBitwiseAnd);
+					case BinaryOperator::BitOr: return arithmetic(spirv::OpBitwiseOr);
+					case BinaryOperator::BitXor: return arithmetic(spirv::OpBitwiseXor);
+					default: throw refused("a division or remainder");
+				}
+			}
+			case ExpressionKind::Construct: {
+				// bool(x), int(x) and uint(x) between bool, int and uint.
+				const std::optional<Type>& target = expression.constructType;
+				if (!target || expression.arguments.size() != 1 || target->isPointer || target->arrayLength
+					|| target->vectorWidth > 1 || target->isMatrix() || !target->namedType.empty() || !target->enumName.empty()
+					|| !(target->scalar == ScalarKind::Bool || integral(target->scalar))) {
+					throw refused("a conversion to anything but bool, int or uint");
+				}
+				ScalarKind from = ScalarKind::Void;
+				const Id value = specConstantExpression(*expression.arguments[0], from, reads, constant);
+				const ScalarKind to = target->scalar;
+				kind = to;
+				if (from == to) {
+					return value;
+				}
+				if (to == ScalarKind::Bool) {
+					return op(to, spirv::OpINotEqual, { value,
+						_builder.emitDeclTyped(spirv::OpConstant, _types.scalar(from), { 0u }) });
+				}
+				if (from == ScalarKind::Bool) {
+					return op(to, spirv::OpSelect, { value, _builder.emitDeclTyped(spirv::OpConstant, _types.scalar(to), { 1u }),
+						_builder.emitDeclTyped(spirv::OpConstant, _types.scalar(to), { 0u }) });
+				}
+				return op(to, spirv::OpIAdd, { value, _builder.emitDeclTyped(spirv::OpConstant, _types.scalar(to), { 0u }) });
+			}
+			case ExpressionKind::Conditional: {
+				ScalarKind condition = ScalarKind::Void;
+				ScalarKind a = ScalarKind::Void;
+				ScalarKind b = ScalarKind::Void;
+				const Id test = specConstantExpression(*expression.left, condition, reads, constant);
+				const Id yes = specConstantExpression(*expression.arguments[0], a, reads, constant);
+				const Id no = specConstantExpression(*expression.arguments[1], b, reads, constant);
+				if (condition != ScalarKind::Bool || a != b) {
+					throw refused("a ?: whose condition is not a bool or whose arms differ in type");
+				}
+				kind = a;
+				return op(kind, spirv::OpSelect, { test, yes, no });
+			}
+			default:
+				throw refused("this expression");
+		}
 	}
 
 	Id Emitter::emitIsFunctionConstantDefined(const Expression& call) {
@@ -9955,8 +10224,9 @@ namespace {
 			if (global.initializer && !_functionConstants.empty()) {
 				std::set<std::string> read;
 				collectIdentifiers(*global.initializer, read);
-				const auto constant = std::find_if(read.begin(), read.end(),
-					[&](const std::string& name) { return functionConstantNamed(name) != nullptr; });
+				const auto constant = std::find_if(read.begin(), read.end(), [&](const std::string& name) {
+					return functionConstantNamed(name) != nullptr || _derivedConstants.count(name);
+				});
 				if (constant != read.end()) {
 					declareFunctionConstantAlias(global, *constant);
 					continue;
@@ -14058,7 +14328,7 @@ namespace {
 		}
 		rejectPlaceThroughConditional(target, "assigning to");
 		if (root.kind == ExpressionKind::Identifier && _bindings.find(root.name) == _bindings.end()
-			&& (_constants.count(root.name) || functionConstantNamed(root.name))) {
+			&& (_constants.count(root.name) || functionConstantNamed(root.name) || _derivedConstants.count(root.name))) {
 			throw CompileError("cannot store to \"" + root.name + "\", a constant declared at file scope");
 		}
 	}

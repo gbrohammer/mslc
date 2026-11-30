@@ -44,6 +44,8 @@ namespace {
 			case OpSpecConstant:
 			case OpSpecConstantTrue:
 			case OpSpecConstantFalse:
+			case OpSpecConstantOp:
+			case OpSpecConstantComposite:
 			case OpVariable:
 			case OpUndef:
 				return Section::TypesGlobals;
