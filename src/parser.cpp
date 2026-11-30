@@ -2197,6 +2197,111 @@ ExpressionPtr Parser::tryParseTraitValue() {
 	return expression;
 }
 
+// "numeric_limits<T>::min()", "::max()" and "::lowest()" of a scalar T, as a constant of type T: an integer's
+// bounds, and a float's or half's largest finite value and smallest normal one (Apple's library gives these).
+ExpressionPtr Parser::tryParseNumericLimit() {
+	if (kind() != TokenKind::Identifier && !at(TokenKind::ColonColon)) {
+		return nullptr;
+	}
+	const auto tokenAt = [&](size_t offset) -> const Token& {
+		return _tokens[std::min(_position + offset, _tokens.size() - 1)];
+	};
+	size_t end = at(TokenKind::ColonColon) ? 1 : 0;
+	while (tokenAt(end + 1).kind == TokenKind::ColonColon && tokenAt(end + 2).kind == TokenKind::Identifier) {
+		end += 2;
+	}
+	if (tokenAt(end).kind != TokenKind::Identifier || tokenAt(end).text != "numeric_limits"
+		|| tokenAt(end + 1).kind != TokenKind::Less) {
+		return nullptr;
+	}
+	size_t nameTokens = 0;
+	if (libraryName(peekResolved(nameTokens)) != "numeric_limits") {
+		return nullptr;
+	}
+	const size_t startLine = line();
+	for (size_t i = 0; i < nameTokens; ++i) {
+		advance();
+	}
+	advance();
+	const Type type = parseType();
+	closeAngle("to close \"numeric_limits<\"");
+	expect(TokenKind::ColonColon, "after \"numeric_limits<...>\"");
+	if (kind() != TokenKind::Identifier) {
+		throw CompileError("expected a member of numeric_limits after \"::\"");
+	}
+	const std::string member(advance().text);
+	expect(TokenKind::LParen, ("after \"numeric_limits<...>::" + member + "\"").c_str());
+	expect(TokenKind::RParen, ("to close \"numeric_limits<...>::" + member + "(\"").c_str());
+	if (member != "min" && member != "max" && member != "lowest") {
+		throw CompileError("numeric_limits<...>::" + member + "() is not lowered; mslc folds min, max and lowest");
+	}
+	if (type.isPointer || type.arrayLength || type.vectorWidth > 1 || type.matrixColumns || !type.namedType.empty()
+		|| !type.enumName.empty() || type.resource != ResourceKind::None || type.isAtomic) {
+		throw CompileError("numeric_limits<" + typeName(type) + "> is not lowered; mslc folds it for a scalar");
+	}
+	const auto node = [&](ExpressionKind kind) {
+		auto expression = std::make_unique<Expression>();
+		expression->kind = kind;
+		expression->line = startLine;
+		return expression;
+	};
+	const auto integer = [&](int64_t value, ScalarKind as) {
+		// A negative bound is written as C writes INT_MIN, so no literal is out of its type.
+		auto literal = node(ExpressionKind::IntLiteral);
+		literal->intKind = as;
+		if (value >= 0) {
+			literal->intValue = static_cast<uint64_t>(value);
+			return literal;
+		}
+		literal->intValue = static_cast<uint64_t>(-(value + 1));
+		auto negate = node(ExpressionKind::Unary);
+		negate->unaryOperator = UnaryOperator::Negate;
+		negate->left = std::move(literal);
+		negate->height = 2;
+		auto one = node(ExpressionKind::IntLiteral);
+		one->intKind = as;
+		one->intValue = 1;
+		auto difference = node(ExpressionKind::Binary);
+		difference->binaryOperator = BinaryOperator::Subtract;
+		difference->left = std::move(negate);
+		difference->right = std::move(one);
+		difference->height = 3;
+		return difference;
+	};
+	const bool max = member == "max";
+	const bool lowest = member == "lowest";
+	ExpressionPtr value;
+	switch (type.scalar) {
+		case ScalarKind::Float:
+		case ScalarKind::Half: {
+			const bool half = type.scalar == ScalarKind::Half;
+			const double largest = half ? 65504.0 : 3.40282346638528859811704183484516925e38;
+			const double smallest = half ? 6.103515625e-05 : 1.17549435082228750796873653722224568e-38;
+			value = node(ExpressionKind::FloatLiteral);
+			value->floatIsHalf = half;
+			value->floatValue = max ? largest : lowest ? -largest : smallest;
+			return value;
+		}
+		case ScalarKind::Int: return integer(max ? INT32_MAX : INT32_MIN, ScalarKind::Int);
+		case ScalarKind::UInt: return integer(max ? UINT32_MAX : 0, ScalarKind::UInt);
+		case ScalarKind::Char: value = integer(max ? 127 : -128, ScalarKind::Int); break;
+		case ScalarKind::UChar: value = integer(max ? 255 : 0, ScalarKind::Int); break;
+		case ScalarKind::Short: value = integer(max ? 32767 : -32768, ScalarKind::Int); break;
+		case ScalarKind::UShort: value = integer(max ? 65535 : 0, ScalarKind::Int); break;
+		default:
+			throw CompileError("numeric_limits<" + typeName(type) + "> is not lowered; mslc folds it for float, half "
+				"and the integers up to 32 bits");
+	}
+	// A narrower integer is its bound converted to its own type.
+	auto construct = node(ExpressionKind::Construct);
+	Type target = type;
+	target.isConst = false;
+	construct->constructType = target;
+	construct->height = value->height + 1;
+	construct->arguments.push_back(std::move(value));
+	return construct;
+}
+
 // enable_if, enable_if_t, make_scalar and make_scalar_t, the name consumed and "<" next.
 void Parser::parseTraitType(const std::string& name, Type& type) {
 	const bool alias = name.size() > 2 && name.compare(name.size() - 2, 2, "_t") == 0;
@@ -2222,6 +2327,54 @@ void Parser::parseTraitType(const std::string& name, Type& type) {
 		if (!holds) {
 			throw SubstitutionFailure("enable_if is not satisfied");
 		}
+	} else if (name.rfind("conditional", 0) == 0) {
+		// conditional<B, T, F>: T where the constant B holds, else F.
+		bool holds = false;
+		{
+			const RestoreFlag noGreater(_noGreater, true);
+			const RestoreFlag dependent(_dependentCondition, false);
+			const ExpressionPtr condition = parseConditional();
+			if (_dependentCondition) {
+				throw DependentTrait("conditional depends on a type that is not deduced yet");
+			}
+			holds = evaluateConstant(*condition, false) != 0;
+		}
+		expect(TokenKind::Comma, ("after the condition of \"" + name + "<\"").c_str());
+		const Type whenTrue = parseType();
+		expect(TokenKind::Comma, ("after the second argument of \"" + name + "<\"").c_str());
+		const Type whenFalse = parseType();
+		closeAngle(("to close \"" + name + "<\"").c_str());
+		result = holds ? whenTrue : whenFalse;
+	} else if (name.rfind("make_unsigned", 0) == 0 || name.rfind("make_signed", 0) == 0) {
+		// make_unsigned<T> and make_signed<T>: the integer scalar or vector of the same width with the
+		// other signedness. Anything that is not an integer (or an enum) is refused, as Apple's library has
+		// no such member type for it.
+		const bool toUnsigned = name.rfind("make_unsigned", 0) == 0;
+		const Type operand = parseType();
+		closeAngle(("to close \"" + name + "<\"").c_str());
+		if (isDeductionMarker(operand)) {
+			throw DependentTrait(name + " depends on a type that is not deduced yet");
+		}
+		static const std::map<ScalarKind, std::pair<ScalarKind, ScalarKind>> kinds = {
+			{ ScalarKind::Char, { ScalarKind::UChar, ScalarKind::Char } },
+			{ ScalarKind::UChar, { ScalarKind::UChar, ScalarKind::Char } },
+			{ ScalarKind::Short, { ScalarKind::UShort, ScalarKind::Short } },
+			{ ScalarKind::UShort, { ScalarKind::UShort, ScalarKind::Short } },
+			{ ScalarKind::Int, { ScalarKind::UInt, ScalarKind::Int } },
+			{ ScalarKind::UInt, { ScalarKind::UInt, ScalarKind::Int } },
+			{ ScalarKind::Long, { ScalarKind::ULong, ScalarKind::Long } },
+			{ ScalarKind::ULong, { ScalarKind::ULong, ScalarKind::Long } },
+		};
+		const auto found = kinds.find(operand.scalar);
+		if (found == kinds.end() || operand.isPointer || operand.arrayLength || operand.matrixColumns
+			|| !operand.namedType.empty() || !operand.enumName.empty() || operand.resource != ResourceKind::None
+			|| operand.isAtomic || operand.addressSpace != AddressSpace::None) {
+			throw CompileError(name + "<" + typeName(operand) + "> is not lowered; mslc makes the signed or unsigned "
+				"form of an integer scalar or vector");
+		}
+		result = operand;
+		result.isConst = false;
+		result.scalar = toUnsigned ? found->second.first : found->second.second;
 	} else {
 		const Type operand = parseType();
 		closeAngle(("to close \"" + name + "<\"").c_str());
@@ -5193,7 +5346,9 @@ Type Parser::parseType(bool allowResource, bool allowAuto, Type* base) {
 	};
 	std::string library = name.empty() ? std::string() : libraryName(name);
 	traitType = (library == "enable_if" || library == "enable_if_t" || library == "make_scalar"
-		|| library == "make_scalar_t") && lookahead(nameTokens).kind == TokenKind::Less;
+		|| library == "make_scalar_t" || library == "make_unsigned" || library == "make_unsigned_t"
+		|| library == "make_signed" || library == "make_signed_t" || library == "conditional"
+		|| library == "conditional_t") && lookahead(nameTokens).kind == TokenKind::Less;
 	if (typenameKeyword && !traitType) {
 		_position = typenameAt;
 		throw CompileError("a dependent type written with \"typename\" is not lowered");
@@ -6057,6 +6212,26 @@ StatementPtr Parser::parseStatement() {
 	if (atKeyword("typedef") || (atKeyword("enum") && !elaboratedEnumLocal)) {
 		throw CompileError("\"" + std::string(current().text) + "\" inside a function is not supported; "
 			"declare it at file scope");
+	}
+
+	// "using T = type;" names a type for the rest of the block, as ANGLE's helper templates write
+	// "using UX = metal::make_unsigned_t<X>;". It is bound as a template's type parameter is: under a key
+	// no spelling reaches, with the name mapped to it in the innermost block, so it ends with the block.
+	if (atKeyword("using") && lookahead().kind == TokenKind::Identifier && lookahead(2).kind == TokenKind::Assign) {
+		advance();
+		const std::string name(advance().text);
+		advance();
+		const Type target = parseType(false, false);
+		if (target.isPointer || target.addressSpace != AddressSpace::None || (target.arrayLength && !target.isStdArray)) {
+			throw CompileError("the alias \"" + name + "\" names a pointer, an array or a type with an address space, "
+				"which a block-scope alias does not take");
+		}
+		expect(TokenKind::Semicolon, "after an alias declaration");
+		const std::string key = "<alias " + name + " " + std::to_string(_blockAliases++) + ">";
+		_typedefs[key] = target;
+		_blocks.back().names[name] = key;
+		statement->kind = StatementKind::ExpressionStatement;
+		return statement;
 	}
 
 	// "using namespace N;" and "using N::x;" hold for the rest of the block.
@@ -7739,6 +7914,9 @@ ExpressionPtr Parser::parsePrimary() {
 
 	if (ExpressionPtr trait = tryParseTraitValue()) {
 		return trait;
+	}
+	if (ExpressionPtr limit = tryParseNumericLimit()) {
+		return limit;
 	}
 
 	if (kind() == TokenKind::Identifier && lookahead().kind == TokenKind::Less) {
