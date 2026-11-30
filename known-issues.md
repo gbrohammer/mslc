@@ -898,3 +898,27 @@ per handle, as before. A lavapipe draw with the Skia fragment shader msl-5bde853
 samplers in the struct, sampled with bias through a switch) checked that each texture is sampled with its own
 sampler; permuted descriptors and a compiler mutant that routes each member to the next one of its type fail.
 
+
+## ANGLE (WebGL) translated shaders (teams-dawn, 2026-11-30)
+
+What ANGLE's GLSL-to-MSL output needed, and what is approximated:
+
+- `[[base_vertex]]` and `[[base_instance]]` are BuiltIn BaseVertex and BaseInstance (capability DrawParameters, so
+  the device needs `shaderDrawParameters`, which indium enables when the driver has it). Measured on lavapipe for
+  an indexed draw (vertexOffset 7, firstInstance 5) and a plain one. For a non-indexed draw Vulkan's BaseVertex is
+  firstVertex; what Metal's `[[base_vertex]]` is for drawPrimitives (vertexStart, or 0) was not checked on a Mac.
+- A program-scope constant computed from function constants (`constant bool b = c && !d;`) is a specialization
+  constant built with OpSpecConstantOp, so it follows the values the pipeline gives. Taken: bool, int and uint,
+  literals, other constants above it, `is_function_constant_defined(c)`, `! ~ -`, `&& ||`, comparisons,
+  `+ - *`, bitwise operators, shifts, `?:` and `bool()/int()/uint()` between those. Refused: floats, division and
+  remainder (a zero divisor at pipeline creation), calls. An undefined function constant reads as 0/false here
+  too (Metal leaves it undefined).
+- `get_num_samples()` has no Vulkan builtin: it is a specialization constant at SpecId 0x40003 (default 1), listed
+  in the reflection as `"sample_count_spec_id"`. The host has to set it to the pipeline's rasterizationSamples;
+  indium does not do that yet, so ANGLE's alpha-to-coverage emulation (the only reader seen) computes its mask
+  for one sample on a multisampled target.
+- `unpack_{s,u}norm{4x8,2x16}_to_float` are the GLSL.std.450 instructions; the `_to_half` forms and the pack
+  functions are not lowered.
+- Parser: a block-scope `using T = type;`, `make_unsigned(_t)`, `make_signed(_t)`, `conditional(_t)`,
+  `numeric_limits<T>::min()/max()/lowest()` for float, half and integers up to 32 bits, and hexadecimal float
+  literals. A file-scope `using T = ...;` is still refused.
